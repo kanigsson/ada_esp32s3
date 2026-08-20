@@ -2,12 +2,12 @@ with ESP32S3.UART.Engine;
 
 package body ESP32S3.UART is
 
-   package E renames ESP32S3.UART.Engine;
+   package E renames ESP32S3.UART.Engine;   --  E: the low-level register engine
 
    --  One protected guard per port -- arbitrates exclusive ownership.  The
    --  guarded section is tiny (flip a flag); Write / Read run outside.
    protected type Port_Guard is
-      entry    Acquire;
+      entry Acquire;
       procedure Release;
    private
       Held : Boolean := False;
@@ -40,17 +40,12 @@ package body ESP32S3.UART is
    ----------------------------------------------------------------------------
 
    package State is
-      --  The Setup path: bring Port up and route its pads (records it Ready).
-      procedure Open (Port   : UART_Port;
-                      Baud   : Baud_Rate;
-                      Bits   : Data_Bits;
-                      Parity : Parity_Mode;
-                      Stop   : Stop_Bits;
-                      Tx, Rx, Rts, Cts  : ESP32S3.GPIO.Optional_Pin;
-                      Rx_Flow_Threshold : Natural);
+      --  First-use bring-up: create Port's bus at safe defaults if it has not
+      --  been made yet.  Idempotent -- a later Acquire of the port reuses it.
+      procedure Ensure (Port : UART_Port);
 
-      --  Has Port been Setup?  (Acquire's init-before-use guard.)
-      function Ready (Port : UART_Port) return Boolean;
+      --  Enable interrupt-driven RX on a port (port-level config, not per-hold).
+      procedure Enable_Rx (Port : UART_Port; Buf : Rx_Buffer_Access);
 
       --  The held port's raw bus -- the one gateway to the registers.
       --  Raises Not_Owned unless S currently holds a port.
@@ -58,69 +53,102 @@ package body ESP32S3.UART is
    end State;
 
    package body State is
-      Buses     : array (UART_Port) of E.Bus;   --  raw bus per port, hidden here
-      Ready_Map : array (UART_Port) of Boolean := (others => False);
+      Buses : array (UART_Port) of E.Bus;       --  raw bus per port, hidden here
+      Made  : array (UART_Port) of Boolean := (others => False);
 
-      procedure Open (Port   : UART_Port;
-                      Baud   : Baud_Rate;
-                      Bits   : Data_Bits;
-                      Parity : Parity_Mode;
-                      Stop   : Stop_Bits;
-                      Tx, Rx, Rts, Cts  : ESP32S3.GPIO.Optional_Pin;
-                      Rx_Flow_Threshold : Natural) is
+      procedure Ensure (Port : UART_Port) is
       begin
-         Buses (Port) := E.Open (Port, Baud, Bits, Parity, Stop);
-         E.Configure_Pins (Buses (Port), Tx, Rx, Rts, Cts, Rx_Flow_Threshold);
-         Ready_Map (Port) := True;
-      end Open;
+         if not Made (Port) then
+            --  Safe default: 115200 8-N-1, no pads routed yet.  Configure
+            --  shapes it to the real link once the caller holds the port.
+            Buses (Port) := E.Open (Port, 115_200, 8, None, One);
+            Made (Port) := True;
+         end if;
+      end Ensure;
 
-      function Ready (Port : UART_Port) return Boolean is (Ready_Map (Port));
+      procedure Enable_Rx (Port : UART_Port; Buf : Rx_Buffer_Access) is
+      begin
+         --  The port need not have been Acquired yet, and there is no Setup any
+         --  more, so bring the bus up first: E.Enable_Buffered_Rx silently does
+         --  nothing on an unopened Bus.
+         Ensure (Port);
+         E.Enable_Buffered_Rx (Buses (Port), Buf);
+      end Enable_Rx;
 
       function Owned (S : Session) return E.Bus is
       begin
          if not S.Active then
-            raise Not_Owned
-              with "UART port used without holding it -- Acquire first";
+            raise Not_Owned with "UART port used without holding it -- Acquire first";
          end if;
          return Buses (S.Port);
       end Owned;
    end State;
 
-   -----------
-   -- Setup --
-   -----------
+   ------------------------
+   -- Enable_Buffered_Rx --
+   ------------------------
 
-   procedure Setup (Port   : UART_Port;
-                    Baud   : Baud_Rate   := 115_200;
-                    Bits   : Data_Bits   := 8;
-                    Parity : Parity_Mode := None;
-                    Stop   : Stop_Bits   := One;
-                    Tx     : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-                    Rx     : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-                    Rts    : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-                    Cts    : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-                    Rx_Flow_Threshold : Natural := 100) is
+   procedure Enable_Buffered_Rx (Port : UART_Port; Buffer : Rx_Buffer_Access) is
    begin
-      State.Open (Port, Baud, Bits, Parity, Stop,
-                  Tx, Rx, Rts, Cts, Rx_Flow_Threshold);
-   end Setup;
+      State.Enable_Rx (Port, Buffer);
+   end Enable_Buffered_Rx;
 
    -------------
    -- Acquire --
    -------------
 
-   procedure Acquire (S : in out Session; Port : UART_Port) is
+   procedure Acquire
+     (S                 : in out Session;
+      Port              : UART_Port;
+      Baud              : Baud_Rate := 115_200;
+      Bits              : Data_Bits := 8;
+      Parity            : Parity_Mode := None;
+      Stop              : Stop_Bits := One;
+      Tx                : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rx                : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rts               : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Cts               : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rx_Flow_Threshold : Natural := 100) is
    begin
-      if not State.Ready (Port) then
-         raise Not_Initialized with "UART port acquired before Setup";
+      if S.Active then
+         raise Program_Error with "UART Session already active; Release first";
       end if;
       Guards (Port).Acquire;          --  suspends here until the port is free
-      S.Port   := Port;
+      State.Ensure (Port);            --  first acquirer creates the controller
+      S.Port := Port;
       S.Active := True;
+      --  Now that S holds the port, apply the requested settings through the
+      --  same ownership-checked path every other configuration call uses.
+      Reconfigure (S, Baud, Bits, Parity, Stop, Tx, Rx, Rts, Cts, Rx_Flow_Threshold);
    end Acquire;
 
+   -----------------
+   -- Reconfigure --
+   -----------------
+
+   procedure Reconfigure
+     (S                 : Session;
+      Baud              : Baud_Rate := 115_200;
+      Bits              : Data_Bits := 8;
+      Parity            : Parity_Mode := None;
+      Stop              : Stop_Bits := One;
+      Tx                : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rx                : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rts               : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Cts               : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rx_Flow_Threshold : Natural := 100)
+   is
+      Bus_Ref : constant E.Bus := State.Owned (S);  --  raises unless we hold the port
+   begin
+      E.Set_Baud (Bus_Ref, Baud);
+      E.Set_Data_Bits (Bus_Ref, Bits);
+      E.Set_Parity (Bus_Ref, Parity);
+      E.Set_Stop_Bits (Bus_Ref, Stop);
+      E.Configure_Pins (Bus_Ref, Tx, Rx, Rts, Cts, Rx_Flow_Threshold);
+   end Reconfigure;
+
    ----------------------------------------------------------------------------
-   --  Post-Setup reconfiguration + transfers -- every one reaches the hardware
+   --  Finer configuration + transfers -- every one reaches the hardware
    --  ONLY through State.Owned (S), so each requires the held port and raises
    --  Not_Owned otherwise.  A change can never race another task's transfer,
    --  and a new operation cannot be written that skips the ownership check.
@@ -147,29 +175,29 @@ package body ESP32S3.UART is
    end Set_Stop_Bits;
 
    procedure Configure_Pins
-     (S    : Session;
-      Tx   : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-      Rx   : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-      Rts  : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
-      Cts  : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+     (S                 : Session;
+      Tx                : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rx                : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Rts               : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
+      Cts               : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
       Rx_Flow_Threshold : Natural := 100;
-      Tx_Invert  : Boolean := False;
-      Rx_Invert  : Boolean := False;
-      Rts_Invert : Boolean := False;
-      Cts_Invert : Boolean := False)
+      Tx_Invert         : Boolean := False;
+      Rx_Invert         : Boolean := False;
+      Rts_Invert        : Boolean := False;
+      Cts_Invert        : Boolean := False)
    is
-      B : constant E.Bus := State.Owned (S);
+      Bus_Ref : constant E.Bus := State.Owned (S);
    begin
-      E.Configure_Pins (B, Tx, Rx, Rts, Cts, Rx_Flow_Threshold);
-      E.Set_Inversion (B, Tx_Invert, Rx_Invert, Rts_Invert, Cts_Invert);
+      E.Configure_Pins (Bus_Ref, Tx, Rx, Rts, Cts, Rx_Flow_Threshold);
+      E.Set_Inversion (Bus_Ref, Tx_Invert, Rx_Invert, Rts_Invert, Cts_Invert);
    end Configure_Pins;
 
    procedure Set_Inversion
-     (S    : Session;
-      Tx   : Boolean := False;
-      Rx   : Boolean := False;
-      Rts  : Boolean := False;
-      Cts  : Boolean := False) is
+     (S   : Session;
+      Tx  : Boolean := False;
+      Rx  : Boolean := False;
+      Rts : Boolean := False;
+      Cts : Boolean := False) is
    begin
       E.Set_Inversion (State.Owned (S), Tx, Rx, Rts, Cts);
    end Set_Inversion;
@@ -201,8 +229,13 @@ package body ESP32S3.UART is
    -- Available --
    ---------------
 
-   function Available (S : Session) return Natural is
-     (E.Rx_Available (State.Owned (S)));
+   function Available (S : Session) return Natural
+   is (E.Rx_Available (State.Owned (S)));
+
+   procedure Repair_Rx (S : Session) is
+   begin
+      E.Repair_Rx (State.Owned (S));
+   end Repair_Rx;
 
    -------------
    -- Release --
@@ -217,7 +250,8 @@ package body ESP32S3.UART is
    end Release;
 
    --  Scope-exit / exception-unwind cleanup: hand the port back if still held.
-   overriding procedure Finalize (S : in out Session) is
+   overriding
+   procedure Finalize (S : in out Session) is
    begin
       Release (S);
    end Finalize;

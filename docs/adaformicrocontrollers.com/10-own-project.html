@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your own project, outside the repo &middot; Bare-Metal Ada on the ESP32-S3</title>
+<meta name="description" content="Don't edit an example. Treat the repository as an SDK: source export.sh once, then scaffold a self-contained project anywhere on disk, with no runtime source copied in and no paths baked into any file.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="masthead">
+  <div class="masthead-inner">
+    <a class="brand" href="index.html"><img class="logo" src="ada.svg" alt="" width="30" height="30">Bare-Metal Ada on the ESP32-S3</a>
+    <span class="tagline">A step-by-step guide to running Ada on the ESP32-S3 with no ESP-IDF, no FreeRTOS, and no Python.</span>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <main>
+    <nav class="pager-top"><a href="09-board-config.html">&larr; Board configuration</a><a href="11-hal.html">Talking to hardware &rarr;</a></nav>
+    <p class="eyebrow">Step 10 of 56</p>
+    <h1>Your own project, outside the repo</h1>
+    <p class="lede">Don't edit an example. Treat the repository as an SDK: source <code>export.sh</code> once, then scaffold a self-contained project anywhere on disk, with no runtime source copied in and no paths baked into any file.</p>
+
+<h2>Source the SDK, scaffold, run</h2>
+
+<pre><code>. ~/ada_esp32s3/export.sh   # once per shell (add to ~/.bashrc)
+mkdir ~/myblink &amp;&amp; cd ~/myblink
+esp32-ada init                        # scaffold app.gpr, board.ads, src/main.adb
+#  ... edit src/main.adb ...
+esp32-ada run -p /dev/ttyACM0         # build + flash + monitor</code></pre>
+
+<p>That one <code>export.sh</code> does three things: it puts
+<code>esp32-ada</code> on your <code>PATH</code>, exports
+<code>ESP32S3_ADA_SDK</code> so a project anywhere can find the SDK, and adds the
+runtime and HAL projects to <code>GPR_PROJECT_PATH</code> &mdash; so both
+<code>gprbuild</code> <em>and</em> the Ada Language Server resolve
+<code>with "esp32s3_rts.gpr"</code> with no path in your project.</p>
+
+<h2>What <code>init</code> writes</h2>
+
+<pre><code>myblink/
+  app.gpr            # withs esp32s3_rts.gpr + esp32s3_hal.gpr (resolved by name)
+  board.ads          # this project's flash / PSRAM sizes
+  src/main.adb       # your code (procedure Main; boots both cores, then idles)
+  build.sh flash.sh  # thin shims into the SDK's shared bare-boot
+  .gitignore
+  .vscode/           # ALS project + build/flash/run tasks driving esp32-ada</code></pre>
+
+<p>Nothing from the SDK is copied in. <code>app.gpr</code> references the runtime
+and HAL <em>by name</em>, and the build shims reach the shared bare-boot through
+<code>$ESP32S3_ADA_SDK</code>. Check the folder into its own git repository if
+you like; it stays portable. To use another SDK library, add
+<code>with "&lt;name&gt;.gpr";</code> to <code>app.gpr</code> for anything under
+the SDK's <code>libs/</code>.</p>
+
+<p>A fresh project defaults to the <strong><code>embedded</code></strong>
+profile, set by an <code>ESP32S3_RTS_PROFILE</code> line in its
+<code>build.sh</code>. Change that line for <code>light-tasking</code> or
+<code>full</code>.</p>
+
+<h2>The verbs</h2>
+
+<p>Every <code>esp32-ada</code> verb mirrors the matching <code>./x</code> one.
+The only difference is the target: <code>./x build gpio0_blink</code> names an
+example inside the clone, while <code>esp32-ada build</code> operates on the
+folder you are standing in.</p>
+
+<table>
+  <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td><code>esp32-ada init [<em>dir</em>]</code></td><td>Scaffold a project in <em>dir</em>, or the current folder.</td></tr>
+    <tr><td><code>esp32-ada build [-P <em>prof</em>]</code></td><td>Build to <code>app.bin</code>.</td></tr>
+    <tr><td><code>esp32-ada flash [-p <em>port</em>]</code></td><td>Build if needed, then flash over the USB ROM bootloader.</td></tr>
+    <tr><td><code>esp32-ada run [-p <em>port</em>] [-P <em>prof</em>]</code></td><td>Build, flash, and open the serial monitor.</td></tr>
+    <tr><td><code>esp32-ada monitor [-p <em>port</em>]</code></td><td>Just the serial console (115200).</td></tr>
+    <tr><td><code>esp32-ada clean</code></td><td>Remove this project's build artifacts.</td></tr>
+    <tr><td><code>esp32-ada config [show | flash-size <em>S</em> | psram-size <em>S</em>]</code></td><td>Show or set this project's sizes.</td></tr>
+    <tr><td><code>esp32-ada debug [-p <em>port</em>]</code></td><td>On-chip debug (OpenOCD + GDB), halting at <code>Main</code>.</td></tr>
+    <tr><td><code>esp32-ada kill-openocd</code></td><td>Kill every OpenOCD, releasing captured USB-JTAG ports.</td></tr>
+    <tr><td><code>esp32-ada install-ide</code> / <code>install-vim</code></td><td>Install the VS Code extension / symlink the Vim plugin.</td></tr>
+  </tbody>
+</table>
+
+<p><code>-p</code>/<code>--port</code> defaults to <code>$ESPPORT</code> or
+<code>/dev/ttyACM0</code>; <code>-C <em>dir</em></code> runs as if from
+<em>dir</em>.</p>
+
+<h2>Lifting an example out of tree</h2>
+
+<p class="warn">Copying a whole example directory elsewhere will <strong>not
+build</strong>. Examples are wired to their location: an Alire path-pin in
+<code>alire.toml</code>, a <code>&lt;name&gt;.gpr</code>, and build shims
+relative to <code>examples/common/bare/</code>.</p>
+
+<p>Scaffold a fresh project and bring the <em>sources</em> across instead. The
+scaffold already supplies the <code>app.gpr</code>, board config and shims that
+make them build:</p>
+
+<pre><code>. /path/to/ada_esp32s3/export.sh
+esp32-ada init ~/myblink &amp;&amp; cd ~/myblink
+SDK=$ESP32S3_ADA_SDK
+cp "$SDK"/examples/esp32s3_gpio0_blink/src/*.ad? src/   # the Ada sources, incl. main.adb
+esp32-ada build
+esp32-ada run -p /dev/ttyACM0</code></pre>
+
+<p>Four things make that copy build cleanly:</p>
+
+<ul>
+  <li><strong>Only <code>src/</code> is yours.</strong> The scaffold's
+      <code>app.gpr</code> already sets <code>Source_Dirs =&gt; "src"</code> and
+      <code>Main =&gt; "main.adb"</code>, so the example's units drop straight
+      in. Overwrite the scaffold's <code>src/main.adb</code>.</li>
+  <li><strong>Match the profile.</strong> The scaffold defaults to
+      <code>embedded</code>, which is what most examples assume. An example
+      written for <code>light-tasking</code> (shown by <code>./x list</code> and
+      in its README) needs the <code>ESP32S3_RTS_PROFILE</code> line
+      changed.</li>
+  <li><strong>Bring board config and C natives if customized.</strong> Copy the
+      example's <code>board.ads</code> if it sets a non-default size, and its
+      <code>glue.c</code> if it has C natives.</li>
+  <li><strong>Extra libraries.</strong> If the example withs more of the SDK's
+      <code>libs/</code> beyond the HAL, add the matching
+      <code>with "&lt;name&gt;.gpr";</code>.</li>
+</ul>
+
+<p class="note">There is no fixed "project location" and no <code>idf.py</code>.
+The SDK is found through <code>$ESP32S3_ADA_SDK</code>, so your project folder
+lives wherever you want it.</p>
+    <nav class="pager">
+      <a class="prev" href="09-board-config.html"><span class="dir">&larr; Previous</span><span class="name">Board configuration</span></a>
+      <a class="next" href="11-hal.html"><span class="dir">Next &rarr;</span><span class="name">Talking to hardware</span></a>
+    </nav>
+
+  </main>
+
+  <!-- After <main> in the source on purpose: on a narrow screen the nav then
+       falls BELOW the article instead of pushing it off the first screen.  On
+       wide screens the grid placement below puts it back on the left. -->
+  <nav class="toc" aria-label="Guide contents">
+    <a class="home" href="index.html">&larr; Guide home</a>
+    <h2>The steps</h2>
+    <ol>
+      <li class="toc-group">
+        <details open>
+          <summary>Getting started<span class="toc-range">1&ndash;12</span></summary>
+          <ol>
+            <li><a href="01-what-you-need.html" data-step="01">What you need</a></li>
+            <li><a href="02-toolchain.html" data-step="02">Installing the toolchain</a></li>
+            <li><a href="03-clone.html" data-step="03">Getting the code</a></li>
+            <li><a href="04-board.html" data-step="04">Board and serial port</a></li>
+            <li><a href="05-first-blink.html" data-step="05">Your first blink</a></li>
+            <li><a href="06-anatomy.html" data-step="06">Reset to Main</a></li>
+            <li><a href="07-build.html" data-step="07">What a build does</a></li>
+            <li><a href="08-profiles.html" data-step="08">Runtime profiles</a></li>
+            <li><a href="09-board-config.html" data-step="09">Board configuration</a></li>
+            <li class="current"><a href="10-own-project.html" data-step="10" aria-current="page">Your own project</a></li>
+            <li><a href="11-hal.html" data-step="11">Talking to hardware</a></li>
+            <li><a href="12-examples.html" data-step="12">The examples</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Chip peripherals<span class="toc-range">13&ndash;29</span></summary>
+          <ol>
+            <li><a href="13-gpio.html" data-step="13">GPIO in depth</a></li>
+            <li><a href="14-i2c.html" data-step="14">I2C in depth</a></li>
+            <li><a href="15-spi.html" data-step="15">SPI in depth</a></li>
+            <li><a href="16-uart.html" data-step="16">UART in depth</a></li>
+            <li><a href="17-gdma.html" data-step="17">GDMA</a></li>
+            <li><a href="18-i2s.html" data-step="18">I2S audio</a></li>
+            <li><a href="19-lcd.html" data-step="19">LCD (i80 / RGB)</a></li>
+            <li><a href="20-twai.html" data-step="20">TWAI (CAN)</a></li>
+            <li><a href="21-rmt.html" data-step="21">RMT pulses</a></li>
+            <li><a href="22-ledc-sdm.html" data-step="22">LEDC &amp; sigma-delta</a></li>
+            <li><a href="23-mcpwm.html" data-step="23">MCPWM</a></li>
+            <li><a href="24-timers-pcnt.html" data-step="24">Timers &amp; pulse counting</a></li>
+            <li><a href="25-analog.html" data-step="25">ADC &amp; touch</a></li>
+            <li><a href="26-rtc.html" data-step="26">RTC, hold &amp; deep sleep</a></li>
+            <li><a href="27-crypto.html" data-step="27">Crypto &amp; RNG</a></li>
+            <li><a href="28-sd.html" data-step="28">SD cards</a></li>
+            <li><a href="29-chip-id.html" data-step="29">Temperature &amp; MAC</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>External devices<span class="toc-range">30&ndash;39</span></summary>
+          <ol>
+            <li><a href="30-display-touch.html" data-step="30">Display &amp; touch</a></li>
+            <li><a href="31-es8311.html" data-step="31">ES8311 codec</a></li>
+            <li><a href="32-sensors.html" data-step="32">IMU &amp; environment</a></li>
+            <li><a href="33-pcf85063a.html" data-step="33">PCF85063A RTC</a></li>
+            <li><a href="34-expanders.html" data-step="34">Port expanders</a></li>
+            <li><a href="35-tx1812.html" data-step="35">TX1812 LEDs</a></li>
+            <li><a href="36-memory.html" data-step="36">Flash, EEPROM &amp; FRAM</a></li>
+            <li><a href="37-tlv2556.html" data-step="37">TLV2556 ADC</a></li>
+            <li><a href="38-gps.html" data-step="38">GPS receiver</a></li>
+            <li><a href="39-w5500.html" data-step="39">W5500 Ethernet</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Networking<span class="toc-range">40&ndash;45</span></summary>
+          <ol>
+            <li><a href="40-net-stack.html" data-step="40">The network stack</a></li>
+            <li><a href="41-dns-ntp.html" data-step="41">DNS &amp; NTP</a></li>
+            <li><a href="42-tls.html" data-step="42">TLS 1.3</a></li>
+            <li><a href="43-wifi.html" data-step="43">Wi-Fi</a></li>
+            <li><a href="44-modbus.html" data-step="44">Modbus TCP</a></li>
+            <li><a href="45-ftp.html" data-step="45">FTP</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Storage &amp; files<span class="toc-range">46&ndash;48</span></summary>
+          <ol>
+            <li><a href="46-block-dev.html" data-step="46">Block devices &amp; wear levelling</a></li>
+            <li><a href="47-ext4.html" data-step="47">ext4 filesystem</a></li>
+            <li><a href="48-fat16.html" data-step="48">FAT16</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Text &amp; tooling<span class="toc-range">49&ndash;52</span></summary>
+          <ol>
+            <li><a href="49-console-fonts.html" data-step="49">Console, text &amp; fonts</a></li>
+            <li><a href="50-esp-loader.html" data-step="50">Programming another ESP32</a></li>
+            <li><a href="51-simd.html" data-step="51">SIMD (PIE)</a></li>
+            <li><a href="52-stack-usage.html" data-step="52">Stack measurement</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Testing &amp; proof<span class="toc-range">53&ndash;54</span></summary>
+          <ol>
+            <li><a href="53-testing.html" data-step="53">Testing &amp; proof</a></li>
+            <li><a href="54-runtime.html" data-step="54">The runtime itself</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Debugging<span class="toc-range">55&ndash;56</span></summary>
+          <ol>
+            <li><a href="55-debugging.html" data-step="55">Debugging</a></li>
+            <li><a href="56-troubleshooting.html" data-step="56">Troubleshooting &amp; next steps</a></li>
+          </ol>
+        </details>
+      </li>
+    </ol>
+  </nav>
+
+</div>
+
+</body>
+</html>

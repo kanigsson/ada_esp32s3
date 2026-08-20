@@ -5,14 +5,17 @@
 --                                                                          --
 --  Xtensa LX7 (ESP32-S3) port.                                            --
 --                                                                          --
---  Clock/alarm use the Xtensa CCOUNT (free-running cycle counter) and      --
---  CCOMPARE0 (internal timer 0 -> interrupt 6, level 1).  ESP-IDF's        --
---  FreeRTOS tick runs off the systimer, so all CCOMPAREn are free.  The    --
---  CCOMPARE0 interrupt is registered through ESP-IDF's low-level CPU        --
---  interrupt dispatch (esp_cpu_intr_set_handler, in glue.c) and routed to  --
---  System.BB.Interrupts.Interrupt_Wrapper, which runs the alarm handler    --
---  and performs the context switch on return.  (Coexistence step toward    --
---  a full FreeRTOS handoff.)                                               --
+--  The clock reads the shared 16 MHz SYSTIMER UNIT0 count (Read_Clock, x15  --
+--  into the 240 MHz Time unit).  The alarm is a SYSTIMER UNIT0 comparator --
+--  per core (TARGET0/core 0, TARGET1/core 1) whose matrix interrupt is      --
+--  routed to CPU_INT 21 (level 2) -> the native level-2 vector             --
+--  (highint5.S) -> Level2_Dispatch -> Interrupt_Wrapper.  Per the FreeRTOS  --
+--  Xtensa model every OS-interacting interrupt sits at a level <=           --
+--  XCHAL_EXCM_LEVEL and handlers are dispatched at EXCM_LEVEL; the vector   --
+--  performs any needed context switch at its outermost exit.  The systimer  --
+--  keeps counting while a core idles in waiti, so the alarm still fires     --
+--  when the whole system is idle; CCOUNT/CCOMPARE2 (the old tick) halted    --
+--  in waiti and could deadlock a fully-idle system, so it is not used.      --
 ------------------------------------------------------------------------------
 
 pragma Restrictions (No_Elaboration_Code);
@@ -28,17 +31,52 @@ package body System.BB.Board_Support is
 
    use System.Multiprocessors;
 
-   Alarm_Interrupt_ID : constant System.BB.Interrupts.Interrupt_ID := 16;
-   --  CCOMPARE2 raises Xtensa internal interrupt 16 (level 5).  We OWN the
-   --  level-5 vector (xt_highint5, in the application's startup glue), so the
-   --  interrupt entry/exit and the context switch are fully native (no
-   --  ESP-IDF interrupt dispatch).  The vector saves the interrupted context,
-   --  calls __gnat_timer_interrupt below, then restores + RFE.
+   Alarm_Interrupt_ID : constant System.BB.Interrupts.Interrupt_ID := 21;
 
-   Alarm_Interrupt_Bit  : constant Unsigned_32 := 2 ** 16;  --  CCOMPARE2/int16
-   Poke_Interrupt_Bit   : constant Unsigned_32 := 2 ** 31;  --  CPU_INT 31 (L5)
+   Alarm_Slot_Taken : Boolean := False;
+   --  Set once the kernel has claimed Alarm_Interrupt_ID for itself.  The
+   --  kernel installs its alarm through the very same Attach_Handler path an
+   --  application uses, so "is this slot reserved?" cannot be answered from
+   --  the id alone -- the FIRST claim is the legitimate one, and every later
+   --  claim is a device driver taking the scheduler's interrupt.  Runtime
+   --  initialisation runs before any library-level elaboration, so the kernel
+   --  is always first.
+   --  The alarm is a SYSTIMER UNIT0 comparator (TARGET0 on core 0, TARGET1 on
+   --  core 1) whose matrix interrupt is routed to CPU_INT 21 (Device_L2_2,
+   --  LEVEL 2) on each core -- see native_setup_systimer_core* in bare_boot.
+   --  It was CPU_INT 26 (level 5), but a level-5 tick can preempt an L2/L3
+   --  window spill and corrupt WINDOWSTART; per the FreeRTOS model the tick
+   --  must be <= EXCM_LEVEL (3) so the spill mask covers it.  At L2 it is
+   --  dispatched by the ordinary Level2_Dispatch (the L2_2 slot already calls
+   --  its handler), so no bespoke tick vector is needed -- xt_highint5 is now
+   --  unused.  We use the systimer (a free-running 16 MHz counter that keeps
+   --  ticking in waiti), so the alarm still fires when the system is idle.
+
    Device_Interrupt_Id  : constant := 23;                   --  CPU_INT 23 (L3)
    Device_Interrupt_Bit : constant Unsigned_32 := 2 ** Device_Interrupt_Id;
+   --  Second level-3 device slot (CPU_INT 27 = Device_L3_1), for a
+   --  hard-real-time source that must be taken AHEAD of the level-2 devices
+   --  -- the LCD RGB bounce refill, which the TWAI traffic (L2) was starving
+   --  past its ~1 ms deadline when both shared level 2.  Handlers dispatch at
+   --  EXCM_LEVEL and so do not preempt each other, but a pending level 3 is
+   --  vectored before any pending level 2 and preempts task code first.
+   Device_L3_1_Id  : constant := 27;                        --  CPU_INT 27 (L3)
+   Device_L3_1_Bit : constant Unsigned_32 := 2 ** Device_L3_1_Id;
+
+   --  CPU_INT 22 is deliberately NOT serviced here.  It is level 3 and
+   --  matrix-drivable, so it looks like a third device slot, but it is the one
+   --  EDGE-triggered slot at level 3 (XCHAL_INTTYPE_MASK_EXTERN_EDGE =
+   --  0x50400400).  Matrix sources assert a level, and an edge slot latches a
+   --  pending bit that only INTCLEAR retires, so servicing it the way 23 and
+   --  27 are serviced re-enters the handler forever and starves every task.
+   --  See Ada.Interrupts.Names for the full account.
+
+   SW_L3_Id  : constant System.BB.Interrupts.Interrupt_ID := 29;
+   SW_L3_Bit : constant Unsigned_32 := 2 ** SW_L3_Id;
+   --  CPU_INT 29 = software-triggered level-3 source (wsr.intset bit 29).
+   --  A handler attached to it (Ada.Interrupts.Names.SW_L3) is cleared by the
+   --  wrapper acking wsr.intclr; used by the stress suite to fire L3 over the
+   --  cross-core poke path.
 
    --  Level-2 device interrupt slots (CPU_INT 19/20/21 = Device_L2_0/1/2).
    L2_0_Id  : constant System.BB.Interrupts.Interrupt_ID := 19;
@@ -47,11 +85,10 @@ package body System.BB.Board_Support is
    L2_0_Bit : constant Unsigned_32 := 2 ** 19;
    L2_1_Bit : constant Unsigned_32 := 2 ** 20;
    L2_2_Bit : constant Unsigned_32 := 2 ** 21;
-   --  The single level-5 vector serves both the timer (CCOMPARE2) and the
-   --  cross-core poke; Timer_Interrupt reads the INTERRUPT register to see
-   --  which fired.  The poke is a FROM_CPU matrix source routed to CPU_INT 31
-   --  on each core (set up in glue.c); CPU_INT 31 is level-triggered, so the
-   --  handler deasserts it by clearing the FROM_CPU source register.
+   --  CPU_INT 21 (L2_2) is shared by the SYSTIMER alarm and the cross-core
+   --  FROM_CPU poke (both matrix sources are mapped to it in bare_boot);
+   --  Level2_Dispatch reads the FROM_CPU register to tell them apart.  Both
+   --  sources are level-triggered, deasserted by clearing their registers.
 
    type Reg32 is mod 2 ** 32 with Size => 32;
 
@@ -62,33 +99,68 @@ package body System.BB.Board_Support is
      Address => System'To_Address (16#600C_003C#);
    --  SYSTEM_CPU_INTR_FROM_CPU_3_REG: poke target core 1.
 
-   --  Preemptive context-switch deferral (Option A; see s-bbcppr +
-   --  context_switch.S __gnat_preempt_dispatch).  A switch requested inside a
-   --  native interrupt is deferred (Context_Switch sets Switch_Pending); the
-   --  vector epilogue dispatches it with no second window spill.
+   --  SYSTIMER (base 0x6002_3000) UNIT0 comparators = the tickless alarm.
+   --  Core 0 arms TARGET0, core 1 arms TARGET1; each comparator's matrix
+   --  interrupt routed to CPU_INT 26 on its own core.  WORK_EN + INT_ENA and
+   --  the matrix routing are done once by native_setup_systimer_core* here we
+   --  only load the deadline (Set_Alarm) and ack it (Clear_Alarm_Interrupt).
+   Systimer_Target0_Hi   : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_301C#);
+   Systimer_Target0_Lo   : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3020#);
+   Systimer_Target0_Conf : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3034#);
+   Systimer_Comp0_Load   : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3050#);
+   Systimer_Target1_Hi   : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3024#);
+   Systimer_Target1_Lo   : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3028#);
+   Systimer_Target1_Conf : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3038#);
+   Systimer_Comp1_Load   : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3054#);
+   Systimer_Int_Clr      : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_306C#);
+   --  INT_CLR: TARGET0 = bit 0, TARGET1 = bit 1 (write-1-to-clear).
 
-   type Core_Word_Array is array (0 .. 1) of Unsigned_32;
-   pragma Volatile_Components (Core_Word_Array);
+   Systimer_Conf         : Reg32 with Volatile, Import,
+     Address => System'To_Address (16#6002_3000#);
+   Target0_Work_En       : constant Reg32 := 2 ** 24;
+   Target1_Work_En       : constant Reg32 := 2 ** 25;
+   --  CONF: per-comparator WORK_EN bits.  The alarm-miss compensation (the
+   --  hardware fires immediately when the loaded target is already in the
+   --  past, SOC_SYSTIMER_ALARM_MISS_COMPENSATE) is evaluated when WORK_EN is
+   --  raised -- so arming MUST toggle it around the load, as esp-idf's
+   --  systimer_hal does.  NB the two cores each RMW their own bit of this
+   --  shared register; both do so only inside their own kernel sections, and
+   --  the arming is per-core rare, so the cross-core RMW window is accepted
+   --  for now (a shared spin lock would close it).
 
-   In_Native_Int : Core_Word_Array := (0, 0);
-   pragma Export (Asm, In_Native_Int, "__gnat_in_native_int");
-   --  Per-core native-interrupt nesting depth.
-
-   Switch_Pending : Core_Word_Array := (0, 0);
-   pragma Export (Asm, Switch_Pending, "__gnat_switch_pending");
-   --  Per-core "a context switch was deferred" flag, consumed by the vector.
+   --  Interrupt architecture (the FreeRTOS Xtensa model; see highint5.S for
+   --  the full design note).  The vector saves the complete context, hops
+   --  onto the per-CPU interrupt stack and calls the dispatch below AT
+   --  INTLEVEL = EXCM_LEVEL, so these bodies (and every handler they run)
+   --  are never preempted by another OS-band interrupt.  They do exactly one
+   --  job -- service the pending sources.  All bookkeeping lives in the
+   --  vector: the nesting count (__gnat_int_nest, owned by the vector asm)
+   --  and the context switch, which the OUTERMOST vector epilogue performs
+   --  itself by comparing First_Thread with Running_Thread -- these bodies
+   --  never call Context_Switch (and s-bbcppr.Context_Switch refuses to
+   --  switch while __gnat_int_nest is nonzero).
 
    procedure Clear_Poke;
    --  Deassert this core's pending FROM_CPU poke source.
 
-   procedure Timer_Interrupt
-     with Export, Convention => C, External_Name => "__gnat_timer_interrupt";
-   --  Called from the level-5 vector: run the alarm handler, then context
-   --  switch if a higher-priority task became ready (interrupt epilogue).
-
-   procedure Native_Enable_Tick
-     with Import, Convention => C, External_Name => "native_enable_tick";
-   --  Enables int 16 (esp_cpu_intr_enable) once the handler is attached.
+   procedure Native_Setup_Systimer_Core0
+     with Import, Convention => C,
+          External_Name => "native_setup_systimer_core0";
+   procedure Native_Setup_Systimer_Core1
+     with Import, Convention => C,
+          External_Name => "native_setup_systimer_core1";
+   --  Per-core: route the SYSTIMER TARGETx int to CPU_INT 21, enable that
+   --  comparator + its interrupt, and unmask the CPU int (core 0 -> TARGET0,
+   --  core 1 -> TARGET1).  Defined in bare_boot.adb (typed SVD access).
 
    procedure Native_Enable_Cpu_Int (N : Integer)
      with Import, Convention => C, External_Name => "native_enable_cpu_int";
@@ -105,15 +177,14 @@ package body System.BB.Board_Support is
 
    procedure Level3_Dispatch
      with Export, Convention => C, External_Name => "__gnat_level3_dispatch";
-   --  Called from the native level-3 vector: ack the device source, run its
-   --  GNARL handler (Interrupt_Wrapper), then the interrupt-epilogue context
-   --  switch -- the same shape as Timer_Interrupt but for level 3.
+   --  Called from the native level-3 vector: service every pending level-3
+   --  device source (CPU_INT 23 and 27) through Interrupt_Wrapper.
 
    procedure Level2_Dispatch
      with Export, Convention => C, External_Name => "__gnat_level2_dispatch";
-   --  Level-2 device dispatch (CPU_INT 19/20/21).  Like Level3_Dispatch but
-   --  with an atomic native-nesting bump: L2 can be preempted by L3/L5 (which,
-   --  sitting at the top of their nests, don't need that).
+   --  Called from the native level-2 vector: service every pending level-2
+   --  source -- the device slots (CPU_INT 19/20) and the shared tick +
+   --  cross-core-poke slot (CPU_INT 21).
 
    procedure Park_Alarm;
    --  Push CCOMPARE2 ~a full period ahead so int 16 cannot fire spuriously
@@ -125,17 +196,24 @@ package body System.BB.Board_Support is
 
    procedure Park_Alarm is
    begin
-      Asm ("rsr.ccount a3"     & ASCII.LF & ASCII.HT &
-           "addi a3, a3, -1"   & ASCII.LF & ASCII.HT &
-           "wsr.ccompare2 a3"  & ASCII.LF & ASCII.HT &
-           "rsync",
-           Clobber  => "a3",
-           Volatile => True);
+      --  Load a far-future deadline into both comparators and clear any stale
+      --  interrupt, so neither fires before the first real Set_Alarm.  Runs
+      --  before native_setup_systimer_core* sets WORK_EN, so it is purely
+      --  defensive (COMPx_LOAD latches the target regardless of WORK_EN).
+      Systimer_Target0_Hi := 16#F_FFFF#;
+      Systimer_Target0_Lo := 16#FFFF_FFFF#;
+      Systimer_Target0_Conf := 0;
+      Systimer_Comp0_Load := 1;
+      Systimer_Target1_Hi := 16#F_FFFF#;
+      Systimer_Target1_Lo := 16#FFFF_FFFF#;
+      Systimer_Target1_Conf := 0;
+      Systimer_Comp1_Load := 1;
+      Systimer_Int_Clr := 16#3#;   --  clear TARGET0 + TARGET1
    end Park_Alarm;
 
-   --------------------
-   -- Timer_Interrupt --
-   --------------------
+   ----------------
+   -- Clear_Poke --
+   ----------------
 
    procedure Clear_Poke is
    begin
@@ -148,59 +226,13 @@ package body System.BB.Board_Support is
       end if;
    end Clear_Poke;
 
-   procedure Timer_Interrupt is
-      Pending : Unsigned_32;
-      Core    : constant Integer := Integer (Multiprocessors.Current_CPU) - 1;
-   begin
-      --  Servicing a native interrupt: defer any context switch requested
-      --  below to the vector epilogue.  Runs at INTLEVEL 5 (masked), so this
-      --  update is not preemptible on this core.
-      In_Native_Int (Core) := In_Native_Int (Core) + 1;
-
-      Asm ("rsr.interrupt %0",
-           Outputs  => Unsigned_32'Asm_Output ("=r", Pending),
-           Volatile => True);
-
-      --  Cross-core poke (CPU_INT 31): ack the source, then run the GNARL poke
-      --  handler (this CPU's expired timing events + alarm wakeups).
-      if (Pending and Poke_Interrupt_Bit) /= 0 then
-         Clear_Poke;
-         System.BB.CPU_Primitives.Multiprocessors.Poke_Handler;
-      end if;
-
-      --  Timer alarm (CCOMPARE2 / int 16): the attached Alarm_Handler re-arms
-      --  CCOMPARE2, which clears int 16.
-      if (Pending and Alarm_Interrupt_Bit) /= 0 then
-         System.BB.Interrupts.Interrupt_Wrapper (Alarm_Interrupt_ID);
-      end if;
-
-      --  Interrupt epilogue: switch to the highest-priority ready thread if it
-      --  differs from the one we interrupted.  Context_Switch saves the
-      --  interrupted thread "solicited" (returning here); the level-5 vector
-      --  performs the final register restore + RFE when it is resumed.
-
-      --  Context_Switch defers while In_Native_Int /= 0 (sets Switch_Pending);
-      --  the vector epilogue performs the real dispatch.
-      if System.BB.Threads.Queues.Context_Switch_Needed then
-         System.BB.CPU_Primitives.Context_Switch;
-      end if;
-
-      In_Native_Int (Core) := In_Native_Int (Core) - 1;
-   end Timer_Interrupt;
-
    ---------------------
    -- Level3_Dispatch --
    ---------------------
 
    procedure Level3_Dispatch is
       Pending : Unsigned_32;
-      Core    : constant Integer := Integer (Multiprocessors.Current_CPU) - 1;
    begin
-      --  Same deferral as Timer_Interrupt.  NOTE: runs at INTLEVEL 3 so a
-      --  level-5 tick can preempt it; the non-atomic +1/-1 is safe only while
-      --  level 5 is the sole other native level (current coexistence config).
-      In_Native_Int (Core) := In_Native_Int (Core) + 1;
-
       Asm ("rsr.interrupt %0",
            Outputs  => Unsigned_32'Asm_Output ("=r", Pending),
            Volatile => True);
@@ -208,16 +240,19 @@ package body System.BB.Board_Support is
       if (Pending and Device_Interrupt_Bit) /= 0 then
          --  Run the attached handler; it clears the device source (CPU_INT 23
          --  is level-triggered, so clearing the source deasserts it).  The
-         --  handler runs at level-3 priority, so int 23 stays masked until it
-         --  returns -- no storm despite the still-asserted source.
+         --  source stays masked until the vector returns -- no storm despite
+         --  the still-asserted line.
          System.BB.Interrupts.Interrupt_Wrapper (Device_Interrupt_Id);
       end if;
-
-      if System.BB.Threads.Queues.Context_Switch_Needed then
-         System.BB.CPU_Primitives.Context_Switch;
+      if (Pending and Device_L3_1_Bit) /= 0 then
+         --  Second L3 device source (CPU_INT 27); same shape as int 23.
+         System.BB.Interrupts.Interrupt_Wrapper (Device_L3_1_Id);
       end if;
-
-      In_Native_Int (Core) := In_Native_Int (Core) - 1;
+      if (Pending and SW_L3_Bit) /= 0 then
+         --  Software-triggered L3 source (CPU_INT 29); the handler must ack it
+         --  (wsr.intclr bit 29) so it does not re-fire on return.
+         System.BB.Interrupts.Interrupt_Wrapper (SW_L3_Id);
+      end if;
    end Level3_Dispatch;
 
    ---------------------
@@ -226,20 +261,8 @@ package body System.BB.Board_Support is
 
    procedure Level2_Dispatch is
       Pending : Unsigned_32;
-      Saved   : Unsigned_32;
       Core    : constant Integer := Integer (Multiprocessors.Current_CPU) - 1;
    begin
-      --  Enter the native interrupt.  Unlike L3/L5, level 2 can be preempted
-      --  by a higher native level (L3 or the L5 tick) *during* this counter
-      --  bump; that could leave In_Native_Int transiently 0 and let the higher
-      --  level context-switch out of this still-active dispatch.  So mask all
-      --  interrupts across the bump (rsil 15) to make it atomic.
-      Asm ("rsil %0, 15",
-           Outputs => Unsigned_32'Asm_Output ("=r", Saved), Volatile => True);
-      In_Native_Int (Core) := In_Native_Int (Core) + 1;
-      Asm ("wsr.ps %0" & ASCII.LF & ASCII.HT & "rsync",
-           Inputs => Unsigned_32'Asm_Input ("r", Saved), Volatile => True);
-
       Asm ("rsr.interrupt %0",
            Outputs  => Unsigned_32'Asm_Output ("=r", Pending),
            Volatile => True);
@@ -251,18 +274,57 @@ package body System.BB.Board_Support is
          System.BB.Interrupts.Interrupt_Wrapper (L2_1_Id);
       end if;
       if (Pending and L2_2_Bit) /= 0 then
+         --  Shared tick + cross-core poke slot (CPU_INT 21).  Both the
+         --  SYSTIMER alarm and the FROM_CPU poke route here.  Handle the poke
+         --  only when its FROM_CPU source is actually asserted (else this is
+         --  an alarm-only tick), then run the alarm handler -- which
+         --  re-checks the clock, so it is safe even if only the poke fired.
+         if (if Core = 0 then From_CPU_2 else From_CPU_3) /= 0 then
+            Clear_Poke;
+
+            --  The poke consumer wakes tasks, and each wakeup's
+            --  Leave_Kernel re-enables interrupts to the RUNNING thread's
+            --  active priority.  Called bare, that is the interrupted
+            --  TASK's priority -- INTLEVEL drops to the task band in the
+            --  middle of this vector, re-opening the OS-band nesting the
+            --  vector architecture forbids (under a cross-core wakeup
+            --  storm the system then lives in that forbidden regime).
+            --  Mirror Interrupt_Wrapper's ceiling protocol: raise the
+            --  interrupted thread around the poke so every nested
+            --  Leave_Kernel stays in the masked band.
+            --
+            --  The ceiling MUST reach Interrupt_Priority'Last, not merely
+            --  L2_2's own (level-2) priority.  A level-3 device source
+            --  (CPU_INT 23/27 -- notably the RGB-LCD bounce refill) sits
+            --  ABOVE this level-2 slot, so an L2_2 ceiling leaves INTLEVEL at
+            --  the level-2 band after Poke_Handler's Leave_Kernel; the L3
+            --  refill then preempts the restore Change_Priority below
+            --  mid-requeue and corrupts this CPU's ready queue (idle left
+            --  mis-ranked at the head -> eventual idle.Next self-loop).
+
+            declare
+               Self_Id         : constant System.BB.Threads.Thread_Id :=
+                 System.BB.Threads.Thread_Self;
+               Caller_Priority : constant Integer :=
+                 System.BB.Threads.Get_Priority (Self_Id);
+            begin
+               System.BB.Threads.Queues.Change_Priority
+                 (Self_Id, System.Interrupt_Priority'Last);
+               --  The ceiling raise MUST take effect before Poke_Handler: its
+               --  Leave_Kernel sets INTLEVEL from Self_Id's priority, which
+               --  must mask every OS-band interrupt.  The engmon freeze was
+               --  this ceiling left too low (an L3 refill preempted the
+               --  requeue).  Dev/-gnata only; stripped on the board.
+               pragma Assert
+                 (System.BB.Threads.Get_Priority (Self_Id) =
+                    System.Interrupt_Priority'Last);
+               System.BB.CPU_Primitives.Multiprocessors.Poke_Handler;
+               System.BB.Threads.Queues.Change_Priority
+                 (Self_Id, Caller_Priority);
+            end;
+         end if;
          System.BB.Interrupts.Interrupt_Wrapper (L2_2_Id);
       end if;
-
-      if System.BB.Threads.Queues.Context_Switch_Needed then
-         System.BB.CPU_Primitives.Context_Switch;
-      end if;
-
-      Asm ("rsil %0, 15",
-           Outputs => Unsigned_32'Asm_Output ("=r", Saved), Volatile => True);
-      In_Native_Int (Core) := In_Native_Int (Core) - 1;
-      Asm ("wsr.ps %0" & ASCII.LF & ASCII.HT & "rsync",
-           Inputs => Unsigned_32'Asm_Input ("r", Saved), Volatile => True);
    end Level2_Dispatch;
 
    ----------------------
@@ -291,26 +353,10 @@ package body System.BB.Board_Support is
 
    package body Time is
 
-      function Read_Count return Timer_Interval;
-      pragma Inline (Read_Count);
-
       function Native_Systimer_Count return Unsigned_64
         with Import, Convention => C,
              External_Name => "native_systimer_count";
       --  Raw shared 16 MHz SYSTIMER UNIT0 count (same value on both cores).
-
-      ----------------
-      -- Read_Count --
-      ----------------
-
-      function Read_Count return Timer_Interval is
-         Count : Timer_Interval;
-      begin
-         Asm ("rsr.ccount %0",
-              Outputs  => Timer_Interval'Asm_Output ("=r", Count),
-              Volatile => True);
-         return Count;
-      end Read_Count;
 
       ----------------
       -- Read_Clock --
@@ -341,35 +387,111 @@ package body System.BB.Board_Support is
       -- Set_Alarm --
       ---------------
 
-      procedure Set_Alarm (Ticks : Timer_Interval) is
-         Small    : constant Boolean := Ticks < 2 ** 20;
-         Margin   : Timer_Interval := (if Ticks = 0 then 1 else Ticks);
-         Deadline : Timer_Interval;
+      Systimer_Arm_Lock : aliased Interfaces.Unsigned_32 := 0
+        with Volatile;
+      --  SYSTIMER_CONF is ONE register shared by both cores, and Set_Alarm
+      --  read-modify-writes it (the WORK_EN toggle) -- concurrently from
+      --  both cores.  A stale write-back from one core glitches the OTHER
+      --  core's WORK_EN mid-arm: re-enabling it while that core's TARGET
+      --  HI/LO are half-written makes the alarm-miss compensation evaluate
+      --  a torn target (a spurious fire -- observed as a self-sustaining
+      --  ~60 us cross-core interrupt storm), and re-disabling can kill a
+      --  just-armed comparator (a lost alarm).  Serialise the arm sequence
+      --  across cores with a S32C1I spinlock, exactly as ESP-IDF wraps its
+      --  systimer alarm operations in a cross-core critical section.  The
+      --  caller runs under Enter_Kernel (local interrupts masked), so the
+      --  holder cannot be preempted and the other core spins for at most
+      --  the ~10-write sequence.
+
+      procedure Systimer_Arm_Acquire;
+      procedure Systimer_Arm_Release;
+
+      procedure Systimer_Arm_Acquire is
+         use Interfaces;
+         Old  : Unsigned_32;
+         Zero : constant Unsigned_32 := 0;
       begin
-         --  Arm CCOMPARE2 = CCOUNT + Margin.  The Xtensa CCOMPARE interrupt
-         --  fires ONLY on the exact CCOUNT = CCOMPARE2 match, so a deadline
-         --  that is already in the past when written is MISSED and will not
-         --  fire until CCOUNT wraps a full 2**32 (~17.9 s).  This bites tiny
-         --  intervals: Update_Alarm programs Time_Difference = 1 whenever an
-         --  alarm is due, and CCOUNT advances past CCOUNT+1 between Read_Count
-         --  and the wsr.  A lost alarm desynchronises the alarm bookkeeping
-         --  (Pending_Alarm), so a delayed task then wakes only on the next
-         --  periodic clock update ~Max_Sleep later (ACATS CXD8002 measured
-         --  15.47 s for an 8 us delay).  For a small interval, re-arm with a
-         --  widening margin until the deadline is provably still ahead of
-         --  CCOUNT (modular forward distance in 1 .. 2**31-1).  A large
-         --  interval is billions of ticks ahead and cannot be missed, so arm
-         --  it once -- which also avoids the past/future ambiguity for
-         --  deadlines more than 2**31 ticks away (e.g. Max_Sleep = 7/8*2**32).
          loop
-            Deadline := Read_Count + Margin;
-            Asm ("wsr.ccompare2 %0" & ASCII.LF & ASCII.HT & "rsync",
-                 Inputs   => Timer_Interval'Asm_Input ("r", Deadline),
-                 Volatile => True);
-            exit when not Small
-              or else Deadline - Read_Count - 1 < 2 ** 31 - 1;
-            Margin := Margin + 64;
+            Old := 1;
+            Asm
+              ("wsr.scompare1 %1"      & ASCII.LF & ASCII.HT &
+               "s32c1i        %0, %2, 0",
+               Outputs  => Unsigned_32'Asm_Output ("+r", Old),
+               Inputs   =>
+                 (Unsigned_32'Asm_Input ("r", Zero),
+                  System.Address'Asm_Input
+                    ("r", Systimer_Arm_Lock'Address)),
+               Volatile => True,
+               Clobber  => "memory");
+            exit when Old = 0;
          end loop;
+      end Systimer_Arm_Acquire;
+
+      procedure Systimer_Arm_Release is
+         use Interfaces;
+         Zero : constant Unsigned_32 := 0;
+      begin
+         Asm
+           ("memw" & ASCII.LF & ASCII.HT & "s32i.n %0, %1, 0",
+            Inputs   =>
+              (Unsigned_32'Asm_Input ("r", Zero),
+               System.Address'Asm_Input ("r", Systimer_Arm_Lock'Address)),
+            Volatile => True,
+            Clobber  => "memory");
+      end Systimer_Arm_Release;
+
+      procedure Set_Alarm (Ticks : Timer_Interval) is
+         Core     : constant Integer :=
+           Integer (Multiprocessors.Current_CPU) - 1;   --  0=core0, 1=core1
+         Now      : constant Unsigned_64 := Native_Systimer_Count;
+         --  Ticks is in 240 MHz Time-units (Read_Clock = systimer count x15);
+         --  convert back to raw 16 MHz systimer ticks.  Floor at 1 so a 0/tiny
+         --  interval still lands ahead of "now" AT COMPUTATION TIME.  The
+         --  count can still overtake the target during the multi-register
+         --  arming sequence below -- and a comparator loaded with a target
+         --  already in the past NEVER fires unless the hardware alarm-miss
+         --  compensation gets to evaluate it, which happens on the WORK_EN
+         --  rising edge (hence the toggle below).  A missed arm here killed
+         --  every "delay until" in the system, permanently, the first time
+         --  the timing-event pattern produced a near-zero re-arm delta.
+         St_Delta : constant Unsigned_64 :=
+           Unsigned_64'Max (1, Unsigned_64 (Ticks) / 15);
+         Deadline : constant Unsigned_64 := Now + St_Delta;
+         Hi       : constant Reg32 :=
+           Reg32 (Shift_Right (Deadline, 32) and 16#F_FFFF#);
+         Lo       : constant Reg32 := Reg32 (Deadline and 16#FFFF_FFFF#);
+      begin
+         --  The St_Delta floor must keep the target ahead of "now" at
+         --  computation time; a target already behind the count never fires.
+         --  A near-zero re-arm delta once killed every "delay until" -- assert
+         --  the floor held (dev/-gnata only; stripped on the board).
+         pragma Assert (Deadline > Now);
+
+         --  Arm this core's UNIT0 comparator (one-shot), esp-idf's sequence:
+         --  WORK_EN off -> target -> CONF (0 = UNIT0, one-shot) -> LOAD ->
+         --  WORK_EN on.  The final enable is what lets the hardware fire
+         --  immediately when the target is already behind the count.  Runs
+         --  under Enter_Kernel, so the sequence is not preempted locally.
+         Systimer_Arm_Acquire;
+
+         --  Cross-core CONF RMW below is serialised: the lock must be held.
+         pragma Assert (Systimer_Arm_Lock /= 0);
+         if Core = 0 then
+            Systimer_Conf := Systimer_Conf and not Target0_Work_En;
+            Systimer_Target0_Hi := Hi;
+            Systimer_Target0_Lo := Lo;
+            Systimer_Target0_Conf := 0;
+            Systimer_Comp0_Load := 1;
+            Systimer_Conf := Systimer_Conf or Target0_Work_En;
+         else
+            Systimer_Conf := Systimer_Conf and not Target1_Work_En;
+            Systimer_Target1_Hi := Hi;
+            Systimer_Target1_Lo := Lo;
+            Systimer_Target1_Conf := 0;
+            Systimer_Comp1_Load := 1;
+            Systimer_Conf := Systimer_Conf or Target1_Work_En;
+         end if;
+         Systimer_Arm_Release;
       end Set_Alarm;
 
       -------------------------
@@ -377,14 +499,16 @@ package body System.BB.Board_Support is
       -------------------------
 
       procedure Clear_Alarm_Interrupt is
-         --  Writing CCOMPARE0 clears the pending int 6.  Park it almost a full
-         --  period ahead so it does not immediately re-fire; the next
-         --  Set_Alarm programs the real deadline.
-         Park : constant Timer_Interval := Read_Count - 1;
+         Core : constant Integer := Integer (Multiprocessors.Current_CPU) - 1;
       begin
-         Asm ("wsr.ccompare2 %0" & ASCII.LF & ASCII.HT & "rsync",
-              Inputs   => Timer_Interval'Asm_Input ("r", Park),
-              Volatile => True);
+         --  Ack this core's comparator (write-1-to-clear its INT_RAW).  The
+         --  one-shot has already fired and will not re-latch until the next
+         --  Set_Alarm re-loads a target (Alarm_Handler calls us then re-arms).
+         if Core = 0 then
+            Systimer_Int_Clr := 16#1#;   --  TARGET0_INT_CLR (bit 0)
+         else
+            Systimer_Int_Clr := 16#2#;   --  TARGET1_INT_CLR (bit 1)
+         end if;
       end Clear_Alarm_Interrupt;
 
       ---------------------------
@@ -395,9 +519,11 @@ package body System.BB.Board_Support is
         (Handler : System.BB.Interrupts.Interrupt_Handler)
       is
       begin
+         --  Alarm is now CPU_INT 21 (level 2), so its priority is the level-2
+         --  priority ('Last - 3), not 'Last (L5) as when it was CPU_INT 26.
          System.BB.Interrupts.Attach_Handler
-           (Handler, Alarm_Interrupt_ID, Interrupt_Priority'Last);
-         Native_Enable_Tick;   --  safe to let int 6 fire now
+           (Handler, Alarm_Interrupt_ID, Interrupt_Priority'Last - 3);
+         Native_Setup_Systimer_Core0;   --  route/enable core 0's TARGET0 alarm
       end Install_Alarm_Handler;
 
    end Time;
@@ -442,6 +568,48 @@ package body System.BB.Board_Support is
       is
          pragma Unreferenced (Prio);
       begin
+         --  Only Xtensa levels 2 and 3 have a native dispatcher
+         --  (Level2_Dispatch / Level3_Dispatch); levels 4 and 5 do not
+         --  (level 5 parks -- highint5.S).  Priority_Of_Interrupt maps a
+         --  dispatched level to at most Interrupt_Priority'Last - 2; any
+         --  higher value means this CPU interrupt would fire into an
+         --  unhandled vector and crash.  Fail loudly at elaboration, not
+         --  silently in the field the first time it asserts -- the class
+         --  of trap the RGB-LCD level-3 promotion sprang on the ceiling.
+         if Priority_Of_Interrupt (Interrupt)
+           > Interrupt_Priority'Last - 2
+         then
+            raise Program_Error with "interrupt level has no dispatcher";
+         end if;
+
+         --  The level check above cannot catch a slot the KERNEL owns at a
+         --  level that IS dispatched.  CPU_INT 21 is exactly that: bare_boot
+         --  routes both the SYSTIMER alarm and the cross-core poke onto it, so
+         --  a device handler there displaces the scheduler's tick and its
+         --  wakeups.  Ada.Interrupts.Names deliberately does not name it, so
+         --  the idiomatic path is a compile error; this catches the escape
+         --  that writes the raw literal.  System.BB.Interrupts refuses the
+         --  second claim too, but with a bare Program_Error that says nothing
+         --  about which slot or why -- and that is the whole difficulty.
+         if Interrupt = Alarm_Interrupt_ID then
+            if Alarm_Slot_Taken then
+               raise Program_Error
+                 with "CPU_INT 21 is the kernel tick + cross-core poke";
+            end if;
+            Alarm_Slot_Taken := True;
+         end if;
+
+         --  Nor can it catch a slot whose LEVEL is dispatched but whose
+         --  TRIGGER TYPE is wrong for a matrix source.  CPU_INT 22 is the one
+         --  edge-triggered slot at level 3; a peripheral holds its line high,
+         --  the edge latches a pending bit no peripheral ack retires, and the
+         --  vector re-fires forever with every task starved.  The board looks
+         --  dead, with no fault and no clue.  Refuse it by name.
+         if Interrupt = 22 then
+            raise Program_Error
+              with "CPU_INT 22 is edge-triggered; use 23 or 27";
+         end if;
+
          --  Enable the CPU interrupt on this core.  Its dedicated vector (the
          --  level of CPU_INT Interrupt) routes to our native dispatch; matrix
          --  routing for a real device source is done by the caller / glue.
@@ -546,7 +714,8 @@ package body System.BB.Board_Support is
          --  the first tick/poke can drive a context switch.
          CPU_Primitives.Disable_Interrupts;
          CPU_Primitives.Initialize_CPU;   --  enable the FPU on core 1
-         Native_Setup_Poke_Core1;   --  enable poke (int 31) + timer (int 16)
+         Native_Setup_Poke_Core1;      --  enable poke (int 31)
+         Native_Setup_Systimer_Core1;  --  route/enable core 1's TARGET1 alarm
          Initialize_Slave (Current_CPU);
       end Core1_Entry;
 

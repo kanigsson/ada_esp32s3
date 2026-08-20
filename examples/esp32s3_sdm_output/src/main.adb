@@ -28,9 +28,9 @@
 --         voltage, or just an LED + series resistor to dim it.
 with Ada.Real_Time; use Ada.Real_Time;
 
-with ESP32S3.SDM;   use ESP32S3.SDM;
+with ESP32S3.SDM; use ESP32S3.SDM;
 with ESP32S3.GPIO;
-with ESP32S3.Log;   use ESP32S3.Log;
+with ESP32S3.Log; use ESP32S3.Log;
 
 with System.BB.CPU_Primitives.Multiprocessors;
 pragma Unreferenced (System.BB.CPU_Primitives.Multiprocessors);
@@ -65,8 +65,8 @@ procedure Main is
    --  Average the output pad over Window_Ms -> high fraction as a percentage.
    function Measure (Window_Ms : Positive) return Float is
       Deadline : constant Time := Clock + Milliseconds (Window_Ms);
-      Samples : Natural := 0;
-      Highs   : Natural := 0;
+      Samples  : Natural := 0;
+      Highs    : Natural := 0;
    begin
       loop
          Samples := Samples + 1;
@@ -85,16 +85,15 @@ procedure Main is
    Console_Warmup_Ms : constant Positive := 200;
 begin
    delay until Clock + Milliseconds (Console_Warmup_Ms);
-   Put_Line ("[sdm] bare-metal SDM sigma-delta density self-test "
-             & "(GPIO-sampled, no wiring)");
+   Put_Line ("[sdm] bare-metal SDM sigma-delta density self-test " & "(GPIO-sampled, no wiring)");
 
    declare
-      Ch : Channel;
+      Channel_Handle : Channel;
    begin
-      Claim (Ch, Test_Channel_Index);
-      Configure (Ch, Pin => Output_Pin, Carrier_Hz => Carrier_Frequency_Hz);
+      Claim (Channel_Handle, Test_Channel_Index);
+      Configure (Channel_Handle, Pin => Output_Pin, Carrier_Hz => Carrier_Frequency_Hz);
       for I in Densities'Range loop
-         Set_Density (Ch, Densities (I));
+         Set_Density (Channel_Handle, Densities (I));
          delay until Clock + Milliseconds (Settle_Ms);
          Measured := Measure (Measure_Window_Ms);
          Ok := abs (Measured - Float (Densities (I))) <= Tolerance_Percent;
@@ -116,14 +115,14 @@ begin
       Reclaimed      : Boolean := False;
    begin
       declare
-         C0 : Channel;
-         C1 : Channel;
-         C2 : Channel;
-         C3 : Channel;
-         C4 : Channel;
-         C5 : Channel;
-         C6 : Channel;
-         C7 : Channel;
+         C0    : Channel;
+         C1    : Channel;
+         C2    : Channel;
+         C3    : Channel;
+         C4    : Channel;
+         C5    : Channel;
+         C6    : Channel;
+         C7    : Channel;
          Extra : Channel;
       begin
          Claim (C0, 0);
@@ -141,10 +140,10 @@ begin
       end;
 
       declare
-         C : Channel;
+         Channel_Handle : Channel;
       begin
-         Claim (C, 0);
-         Reclaimed := Is_Valid (C);
+         Claim (Channel_Handle, 0);
+         Reclaimed := Is_Valid (Channel_Handle);
       end;
 
       Put ("[sdm] raii: 8-claimed=");

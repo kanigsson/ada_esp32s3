@@ -50,13 +50,47 @@ needs it). **`esp32s3_gpio0_blink`** is the minimal end.
    (NMEA `GGA`/`RMC`). When in doubt, write it out. The same goes for a package
    rename: `package Expander renames ESP32S3.CH422G;` beats `package CH ...`.
 
-6. **Put the "why" in the code, not only the README.** If understanding a line
+6. **No mysterious names.** A name must say what the thing *is* or *does*, so a
+   reader never has to hunt for its meaning. No opaque placeholders (`Data`,
+   `Tmp`, `Thing`, `X`, `Val2`), no single letters outside a loop index, and no
+   invented codename or tag whose meaning lives only in your head or in another
+   file. The test: if learning what a name refers to means scrolling away, opening
+   the datasheet, or running the code to watch what it holds, it is mysterious —
+   rename it to the thing it actually is. (This is the flip side of rule 5:
+   rule 5 forbids *shortening* a real name; this forbids a name that carries *no
+   meaning* to shorten.)
+
+7. **Put the "why" in the code, not only the README.** If understanding a line
    needs a fact (why this address means PSRAM, why this delay, why this order),
    state it inline. The example should stand alone.
 
-7. **Don't change documented output to suit the rewrite.** Console strings that
+8. **Don't change documented output to suit the rewrite.** Console strings that
    the example's README quotes are a contract — preserve them verbatim. Improve
    the code around them.
+
+## Libraries: two conventions the examples rely on
+
+These bind library APIs (`libs/`), which the examples then get to trust.
+
+9. **One error vocabulary per layer.** A library API reports failure through a
+   **status enumeration** (`MQTT.Client.Status`, `Net_Devices.Status`) — an enum
+   names *what* went wrong and lets a caller `case` over it. A bare `Boolean`
+   out-value is allowed only for a genuinely binary fact (`Resolve` either
+   produced an address or did not); the moment two failure causes exist that a
+   caller might treat differently, it must be an enum. **Exceptions are confined
+   to the `GNAT.Sockets` facade**, whose contract mirrors desktop GNAT.Sockets
+   (`Socket_Error`) so the same sources compile natively — and every library
+   sitting on the facade must therefore catch `Socket_Error` on *every* socket
+   call path, send included: unhandled, it is a board reset, not an error
+   report. (Measured: a dead route once escaped `DNS_Client` through an
+   unguarded `Send_Socket` and reboot-looped the board mid-failover.)
+
+10. **State the concurrency contract at the spec.** Bare-metal code often
+   relies on "one task owns this object" — fine, but write it down: what may
+   be shared, what needs external serialisation, and what the library locks
+   internally (the BG95's transaction lock; the socket pool's protected
+   claim/release). If a package keeps benign global state (a port rotor, a
+   transaction-id counter), say what concurrent use does to it.
 
 ## Before you commit
 

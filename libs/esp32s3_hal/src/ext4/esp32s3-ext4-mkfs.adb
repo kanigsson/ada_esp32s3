@@ -1,29 +1,29 @@
 with Interfaces; use Interfaces;
+with ESP32S3.Ext4.Mkfs.Math;
 
 package body ESP32S3.Ext4.Mkfs is
 
    use type ESP32S3.Block_Dev.Sector_Index;
 
-   BS   : constant := 4096;          --  block size
-   SPB  : constant := BS / 512;      --  512-byte sectors per block = 8
-   ISz  : constant := 256;           --  inode size
-   IPB  : constant := BS / ISz;      --  inodes per inode-table block = 16
-   BPG  : constant := 8 * BS;        --  blocks per group = 32768 (one bitmap block)
+   BS  : constant := 4096;          --  block size
+   SPB : constant := BS / 512;      --  512-byte sectors per block = 8
+   ISz : constant := 256;           --  inode size
+   BPG : constant := 8 * BS;        --  blocks per group = 32768 (one bitmap block)
 
-   Magic        : constant U16 := 16#EF53#;
-   Feat_Incompat : constant U32 := 16#0000_0002#;  --  INCOMPAT_FILETYPE only
+   Magic          : constant U16 := 16#EF53#;
+   Feat_Incompat  : constant U32 := 16#0000_0002#;  --  INCOMPAT_FILETYPE only
    Compat_Journal : constant U32 := 16#0000_0004#; --  COMPAT_HAS_JOURNAL
-   FT_Dir       : constant U8  := 2;       --  ext4_dir_entry file type: directory
-   First_Ino    : constant := 11;          --  first non-reserved inode
-   Root_Ino     : constant := 2;
-   LPF_Ino      : constant := 11;          --  lost+found
-   Journal_Ino  : constant := 8;           --  the JBD2 journal (a reserved inode)
-   Used_Inodes  : constant := 11;          --  reserved 1..10 + lost+found (11)
+   FT_Dir         : constant U8 := 2;       --  ext4_dir_entry file type: directory
+   First_Ino      : constant := 11;          --  first non-reserved inode
+   Root_Ino       : constant := 2;
+   LPF_Ino        : constant := 11;          --  lost+found
+   Journal_Ino    : constant := 8;           --  the JBD2 journal (a reserved inode)
+   Used_Inodes    : constant := 11;          --  reserved 1..10 + lost+found (11)
 
-   Direct_Ptrs  : constant := 12;          --  i_block[0..11] are direct
-   J_Blocks     : constant U32 := 1024;    --  journal length incl its SB (4 MiB @ 4K)
-   J_Magic      : constant U32 := 16#C03B_3998#;  --  JBD2 superblock magic (BE on disk)
-   J_SB_V2      : constant U32 := 4;        --  JBD2_SUPERBLOCK_V2 block type
+   Direct_Ptrs : constant := 12;          --  i_block[0..11] are direct
+   J_Blocks    : constant U32 := 1024;    --  journal length incl its SB (4 MiB @ 4K)
+   J_Magic     : constant U32 := 16#C03B_3998#;  --  JBD2 superblock magic (BE on disk)
+   J_SB_V2     : constant U32 := 4;        --  JBD2_SUPERBLOCK_V2 block type
 
    subtype Block is Byte_Array (0 .. BS - 1);
 
@@ -49,13 +49,8 @@ package body ESP32S3.Ext4.Mkfs is
    end Set_Bits;
 
    --  Encode one classic-mapped inode into Tbl at its in-table offset.
-   procedure Put_Inode (Tbl   : in out Block;
-                        Off   : Natural;
-                        Mode  : U16;
-                        Links : U16;
-                        Size  : U32;
-                        Blk0  : U32)
-   is
+   procedure Put_Inode
+     (Tbl : in out Block; Off : Natural; Mode : U16; Links : U16; Size : U32; Blk0 : U32) is
    begin
       Put_U16 (Tbl, Off + 16#00#, Mode);
       Put_U32 (Tbl, Off + 16#04#, Size);                  --  i_size_lo
@@ -67,16 +62,13 @@ package body ESP32S3.Ext4.Mkfs is
    end Put_Inode;
 
    --  Write a directory entry; Rec_Len is the on-disk record length.
-   procedure Put_Dirent (B       : in out Block;
-                         Off     : Natural;
-                         Ino     : U32;
-                         Rec_Len : U16;
-                         Name    : String) is
+   procedure Put_Dirent (B : in out Block; Off : Natural; Ino : U32; Rec_Len : U16; Name : String)
+   is
    begin
       Put_U32 (B, Off + 0, Ino);
       Put_U16 (B, Off + 4, Rec_Len);
-      Put_U8  (B, Off + 6, U8 (Name'Length));
-      Put_U8  (B, Off + 7, FT_Dir);
+      Put_U8 (B, Off + 6, U8 (Name'Length));
+      Put_U8 (B, Off + 7, FT_Dir);
       for I in Name'Range loop
          B (Off + 8 + (I - Name'First)) := U8 (Character'Pos (Name (I)));
       end loop;
@@ -86,42 +78,35 @@ package body ESP32S3.Ext4.Mkfs is
    -- Format --
    ------------
 
-   procedure Format (Dev          : ESP32S3.Block_Dev.Device;
-                     Total_Blocks : U32     := 0;
-                     Volume_Label : String  := "";
-                     Journal      : Boolean := False)
+   procedure Format
+     (Dev          : ESP32S3.Block_Dev.Device;
+      Total_Blocks : U32 := 0;
+      Volume_Label : String := "";
+      Journal      : Boolean := False)
    is
-      Dev_Blocks : constant U64 :=
-        U64 (ESP32S3.Block_Dev.Sector_Count (Dev)) / SPB;
-      T : constant U32 :=
-        (if Total_Blocks /= 0 then Total_Blocks else U32 (Dev_Blocks));
+      Dev_Blocks : constant U64 := U64 (ESP32S3.Block_Dev.Sector_Count (Dev)) / SPB;
+      T          : constant U32 := (if Total_Blocks /= 0 then Total_Blocks else U32 (Dev_Blocks));
 
-      --  Inode count: ~one per 16 KiB (mkfs default), rounded to a whole
-      --  inode-table block, at least 16.
-      Raw_I : constant U32 := U32'Max (16, T / 4);
-      I     : constant U32 := ((Raw_I + IPB - 1) / IPB) * IPB;   --  multiple of 16
-      IT    : constant U32 := I / IPB;                           --  inode-table blocks
+      --  Fixed single-group block layout (first_data_block = 0 for BS > 1024);
+      --  everything after the inode table is sized/placed by Mkfs.Math below.
+      GDT_Blk  : constant U32 := 1;
+      BBmp_Blk : constant U32 := 2;
+      IBmp_Blk : constant U32 := 3;
+      ITbl_Blk : constant U32 := 4;
 
-      --  Fixed single-group block layout (first_data_block = 0 for BS > 1024):
-      GDT_Blk   : constant U32 := 1;
-      BBmp_Blk  : constant U32 := 2;
-      IBmp_Blk  : constant U32 := 3;
-      ITbl_Blk  : constant U32 := 4;
-      Root_Blk  : constant U32 := ITbl_Blk + IT;     --  root directory data
-      LPF_Blk   : constant U32 := Root_Blk + 1;      --  lost+found data
+      --  Geometry, filled in from the (proved) Mkfs.Math after the size guards
+      --  pass -- so Compute_Layout is only ever called with T <= BPG, and
+      --  Free_Blocks only once T > Used_Blks (its and Free_Inodes' preconditions).
+      I         : U32;   --  inode count (s_inodes_count)
+      IT        : U32;   --  inode-table blocks
+      Root_Blk  : U32;   --  root directory data
+      LPF_Blk   : U32;   --  lost+found data
+      J_First   : U32;   --  journal block 0 (its superblock; journal only)
+      J_Ind     : U32;   --  journal single-indirect block (journal only)
+      Used_Blks : U32;   --  metadata + directory (+ journal) blocks in use
 
-      --  Optional JBD2 journal: J_Blocks data blocks (J_First holds journal
-      --  block 0, the journal superblock) mapped classically -- 12 direct + one
-      --  single-indirect block (J_Ind), which addresses 1024 blocks.
-      J_First : constant U32 := LPF_Blk + 1;
-      J_Ind   : constant U32 := J_First + J_Blocks;  --  indirect block (journal only)
-      J_Total : constant U32 := (if Journal then J_Blocks + 1 else 0);  --  + indirect
-
-      Used_Blks : constant U32 :=
-        (if Journal then J_First + J_Total else LPF_Blk + 1);
-
-      Free_Blocks : constant U32 := T - Used_Blks;
-      Free_Inodes : constant U32 := I - Used_Inodes;
+      Free_Blocks : U32;
+      Free_Inodes : U32;
 
       B : Block;
    begin
@@ -129,11 +114,28 @@ package body ESP32S3.Ext4.Mkfs is
          raise Unknown_Size with "mkfs: device size unknown, pass Total_Blocks";
       elsif T > BPG then
          raise Too_Large with "mkfs: > 1 block group not supported";
-      elsif T <= Used_Blks then
-         raise Too_Small
-           with (if Journal then "mkfs: device too small for a journal"
-                 else "mkfs: device too small for the metadata");
       end if;
+
+      declare
+         L : constant Math.Layout := Math.Compute_Layout (T, Journal);
+      begin
+         if T <= L.Used_Blks then
+            raise Too_Small
+              with
+                (if Journal
+                 then "mkfs: device too small for a journal"
+                 else "mkfs: device too small for the metadata");
+         end if;
+         I           := L.Inodes;
+         IT          := L.Inode_Table;
+         Root_Blk    := L.Root_Blk;
+         LPF_Blk     := L.LPF_Blk;
+         J_First     := L.J_First;
+         J_Ind       := L.J_Ind;
+         Used_Blks   := L.Used_Blks;
+         Free_Blocks := Math.Free_Blocks (L, T);
+         Free_Inodes := Math.Free_Inodes (L);
+      end;
 
       ----------------------------------------------------------------------
       --  Block 0: padding (0 .. 1023) then the superblock at offset 1024.
@@ -162,12 +164,15 @@ package body ESP32S3.Ext4.Mkfs is
          Put_U32 (B, O + 16#54#, First_Ino);           --  s_first_ino
          Put_U16 (B, O + 16#58#, ISz);                 --  s_inode_size
          Put_U16 (B, O + 16#5A#, 0);                   --  s_block_group_nr
-         Put_U32 (B, O + 16#5C#,                        --  s_feature_compat
-                  (if Journal then Compat_Journal else 0));
+         Put_U32
+           (B,
+            O + 16#5C#,                        --  s_feature_compat
+            (if Journal then Compat_Journal else 0));
          Put_U32 (B, O + 16#60#, Feat_Incompat);       --  s_feature_incompat
          Put_U32 (B, O + 16#64#, 0);                   --  s_feature_ro_compat
          if Journal then
             Put_U32 (B, O + 16#E0#, Journal_Ino);      --  s_journal_inum
+
          end if;
          --  s_uuid (0x68 .. 0x77): a fixed, nonzero id (value is not validated).
          for K in 0 .. 15 loop
@@ -175,8 +180,7 @@ package body ESP32S3.Ext4.Mkfs is
          end loop;
          --  s_volume_name (0x78 .. 0x87)
          for K in 0 .. Natural'Min (Volume_Label'Length, 16) - 1 loop
-            B (O + 16#78# + K) :=
-              U8 (Character'Pos (Volume_Label (Volume_Label'First + K)));
+            B (O + 16#78# + K) := U8 (Character'Pos (Volume_Label (Volume_Label'First + K)));
          end loop;
       end;
       Write_Block (Dev, 0, B);
@@ -218,11 +222,11 @@ package body ESP32S3.Ext4.Mkfs is
       ----------------------------------------------------------------------
       B := [others => 0];
       --  root: dir, 0755, links = 2 (".","..") + 1 subdir (lost+found)
-      Put_Inode (B, (Root_Ino - 1) * ISz,
-                 Mode => 16#41ED#, Links => 3, Size => BS, Blk0 => Root_Blk);
+      Put_Inode
+        (B, (Root_Ino - 1) * ISz, Mode => 16#41ED#, Links => 3, Size => BS, Blk0 => Root_Blk);
       --  lost+found: dir, 0700, links = 2 (".", entry in root)
-      Put_Inode (B, (LPF_Ino - 1) * ISz,
-                 Mode => 16#41C0#, Links => 2, Size => BS, Blk0 => LPF_Blk);
+      Put_Inode
+        (B, (LPF_Ino - 1) * ISz, Mode => 16#41C0#, Links => 2, Size => BS, Blk0 => LPF_Blk);
       --  journal (inode 8): a regular file mapping the J_Blocks log blocks
       --  classically (12 direct + one indirect at J_Ind).
       if Journal then
@@ -234,7 +238,8 @@ package body ESP32S3.Ext4.Mkfs is
             Put_U16 (B, O + 16#1A#, 1);                     --  i_links_count
             Put_U32 (B, O + 16#1C#, (J_Blocks + 1) * (BS / 512));  --  i_blocks (+indirect)
             Put_U16 (B, O + 16#80#, 32);                    --  i_extra_isize
-            for K in 0 .. Direct_Ptrs - 1 loop              --  i_block[0..11]: direct
+            for K in 0 .. Direct_Ptrs - 1 loop
+               --  i_block[0..11]: direct
                Put_U32 (B, O + 16#28# + K * 4, J_First + U32 (K));
             end loop;
             Put_U32 (B, O + 16#28# + Direct_Ptrs * 4, J_Ind);  --  i_block[12]: indirect
@@ -270,10 +275,12 @@ package body ESP32S3.Ext4.Mkfs is
          Put_U32_BE (B, 16#18#, 1);                --  s_sequence (first expected)
          Put_U32_BE (B, 16#1C#, 0);                --  s_start = 0 -> empty/clean
          Put_U32_BE (B, 16#40#, 1);                --  s_nr_users
-         for K in 0 .. 15 loop                     --  s_uuid = the fs uuid
+         for K in 0 .. 15 loop
+            --  s_uuid = the fs uuid
             Put_U8 (B, 16#30# + K, U8 (16#A0# + K));
          end loop;
-         for K in 0 .. 15 loop                     --  s_users[0] = the fs uuid
+         for K in 0 .. 15 loop
+            --  s_users[0] = the fs uuid
             Put_U8 (B, 16#100# + K, U8 (16#A0# + K));
          end loop;
          Write_Block (Dev, J_First, B);
@@ -283,7 +290,7 @@ package body ESP32S3.Ext4.Mkfs is
       --  Root directory block: ".", "..", "lost+found".
       ----------------------------------------------------------------------
       B := [others => 0];
-      Put_Dirent (B, 0,  Root_Ino, 12, ".");
+      Put_Dirent (B, 0, Root_Ino, 12, ".");
       Put_Dirent (B, 12, Root_Ino, 12, "..");
       Put_Dirent (B, 24, LPF_Ino, U16 (BS - 24), "lost+found");
       Write_Block (Dev, Root_Blk, B);
@@ -292,7 +299,7 @@ package body ESP32S3.Ext4.Mkfs is
       --  lost+found directory block: ".", "..".
       ----------------------------------------------------------------------
       B := [others => 0];
-      Put_Dirent (B, 0,  LPF_Ino, 12, ".");
+      Put_Dirent (B, 0, LPF_Ino, 12, ".");
       Put_Dirent (B, 12, Root_Ino, U16 (BS - 12), "..");
       Write_Block (Dev, LPF_Blk, B);
    end Format;

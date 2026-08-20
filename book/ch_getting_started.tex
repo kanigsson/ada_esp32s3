@@ -9,7 +9,7 @@ language techniques; this one just gets you running.
 
 \begin{description}[style=nextline]
 \item[An ESP32-S3 board.] Any devkit with the built-in USB-Serial-JTAG port (most
-  of them). One USB cable is enough -- it carries the console \emph{and} the
+  of them). One USB cable is enough. It carries the console \emph{and} the
   debugger.
 \item[Alire (\texttt{alr}).] The Ada package manager fetches the toolchains the
   build needs: the \texttt{gnat\_xtensa\_esp32\_elf} cross-compiler, a native
@@ -23,22 +23,22 @@ language techniques; this one just gets you running.
 
 \section{Get the code}
 
-The runtime depends on two git submodules (the \texttt{bb-runtimes} fork that
-carries the ESP32-S3 bareboard runtime, and \texttt{xtensa-dynconfig}), so clone
-\emph{recursively}:
+The \texttt{bb-runtimes} fork that carries the ESP32-S3 bareboard runtime and
+\texttt{xtensa-dynconfig} are vendored as ordinary directories, so there are no
+submodules to fetch. Either unzip a tagged release archive (no git required) or
+clone:
 
 \begin{lstlisting}[style=sh]
-git clone --recurse-submodules \
-    https://github.com/rowsail/ada_esp32s3.git
+git clone https://github.com/rowsail/ada_esp32s3.git
 cd ada_esp32s3
-#  (if you already cloned without submodules:)
-git submodule update --init --recursive
 \end{lstlisting}
+
+\noindent The book itself is attached as a PDF to the same release.
 
 \section{The \texttt{./x} dispatcher}\index{x helper script}
 
-The repository ships with over sixty ready-to-run examples, and one script at
-its root -- \texttt{./x} -- drives all of them \emph{from inside the clone}. (For
+The repository ships with 96 ready-to-run examples, and one script at
+its root (\texttt{./x}) drives all of them \emph{from inside the clone}. (For
 your \emph{own} application, kept outside the repo, the counterpart command is
 \texttt{esp32-ada}, \S\ref{sec:esp32-ada}; the two share the same verbs.) List the
 examples, then build, flash and watch one:
@@ -53,7 +53,7 @@ host tool), writes it to the board (the Ada \texttt{esp\_flash} tool, over the
 chip's ROM bootloader), resets, and streams the console. The first build also
 generates the runtime for the chosen profile, so it takes a little longer; later
 ones are incremental. The blink example toggles an LED and prints over the
-console -- your first Ada running bare-metal on the S3.
+console: your first Ada running bare-metal on the S3.
 
 The pieces are also separate commands when you want them:
 
@@ -118,13 +118,13 @@ Meditation, and the editor integration in full.
 \texttt{./x} is for the examples that ship \emph{inside} the clone. For your own
 application you do not edit an example or copy the runtime into your tree: you
 treat this repository as an \emph{SDK} and scaffold a standalone project anywhere
-on disk. The launcher that does this -- the out-of-tree counterpart of
-\texttt{./x}, with the same verbs -- is \texttt{esp32-ada}.
+on disk. The launcher that does this (the out-of-tree counterpart of
+\texttt{./x}, with the same verbs) is \texttt{esp32-ada}.
 
 It becomes available when you \emph{source} the SDK's \texttt{export.sh} once per
 shell. That one step puts \texttt{esp32-ada} on your \texttt{PATH}, exports
 \texttt{ESP32S3\_ADA\_SDK} (so a project folder anywhere can find the SDK), and
-adds the runtime and HAL projects to \texttt{GPR\_PROJECT\_PATH} -- so both
+adds the runtime and HAL projects to \texttt{GPR\_PROJECT\_PATH}, so both
 \texttt{gprbuild} \emph{and} the Ada Language Server resolve
 \texttt{with "esp32s3\_rts.gpr"} with no path baked into your project:
 
@@ -146,7 +146,7 @@ are standing in:
 \textbf{Command} & \textbf{What it does} \\ \midrule
 \endhead
 \texttt{esp32-ada init [\textit{dir}]} & Scaffold a project in \textit{dir} (or the current folder). \\
-\texttt{esp32-ada build [-P \textit{prof}]} & Build to \texttt{app.bin}. \textit{prof} = \texttt{light-tasking} (default), \texttt{embedded}, or \texttt{full}. \\
+\texttt{esp32-ada build [-P \textit{prof}]} & Build to \texttt{app.bin}. \textit{prof} = \texttt{light-tasking}, \texttt{embedded}, or \texttt{full}; with no \texttt{-P} it follows the project's \texttt{build.sh} (a fresh \texttt{init} = \texttt{embedded}). \\
 \texttt{esp32-ada flash [-p \textit{port}]} & Build if needed, then flash over the USB ROM bootloader. \\
 \texttt{esp32-ada run [-p \textit{port}] [-P \textit{prof}]} & Build, flash, and open the serial monitor. \\
 \texttt{esp32-ada monitor [-p \textit{port}]} & Just the serial console (115200). \\
@@ -172,19 +172,20 @@ myblink/
   .vscode/           # ALS project + build/flash/run tasks driving esp32-ada
 \end{lstlisting}
 
-Nothing from the SDK is copied in -- \texttt{app.gpr} references the runtime and
+Nothing from the SDK is copied in: \texttt{app.gpr} references the runtime and
 HAL \emph{by name} through \texttt{GPR\_PROJECT\_PATH}, and the build shims call the
 SDK's shared bare-boot through \texttt{\$ESP32S3\_ADA\_SDK}. Add another SDK library
 the same way: \texttt{with "<name>.gpr";} in \texttt{app.gpr} for anything under the
-SDK's \texttt{libs/}. The default profile is \texttt{light-tasking}; pass
-\texttt{-P embedded} (or \texttt{full}) to build under another
+SDK's \texttt{libs/}. A fresh project defaults to the \texttt{embedded} profile: its
+\texttt{build.sh} exports \texttt{ESP32S3\_RTS\_PROFILE}, so change that line to
+\texttt{light-tasking} or \texttt{full} to build under another
 (Chapter~\ref{ch:profiles}).
 
 \subsection{Taking an example out of tree to edit}\index{examples}
 
-The in-repo examples are wired to their location -- an Alire path-pin in
+The in-repo examples are wired to their location (an Alire path-pin in
 \texttt{alire.toml}, a \texttt{\textit{name}.gpr}, and build shims relative to
-\texttt{examples/common/bare/} -- so copying a whole example directory elsewhere
+\texttt{examples/common/bare/}), so copying a whole example directory elsewhere
 will not build. Instead, scaffold a fresh project and bring the \emph{sources}
 across; the scaffold already supplies the \texttt{app.gpr}, board config and build
 shims that make them build:
@@ -194,7 +195,7 @@ shims that make them build:
 esp32-ada init ~/myblink && cd ~/myblink
 SDK=$ESP32S3_ADA_SDK
 cp "$SDK"/examples/esp32s3_gpio0_blink/src/*.ad? src/   # the Ada sources (incl. main.adb)
-esp32-ada build                                         # gpio0_blink uses the default light-tasking
+esp32-ada build                                         # the scaffold defaults to embedded
 esp32-ada run -p /dev/ttyACM0
 \end{lstlisting}
 
@@ -205,13 +206,16 @@ A few things make the copy build cleanly:
   \texttt{app.gpr} (\texttt{Source\_Dirs => "src"}, \texttt{Main => "main.adb"}),
   so the example's \texttt{src/main.adb} (a \texttt{procedure Main}) and its other
   units drop straight in. Overwrite the scaffold's \texttt{src/main.adb}.
-\item \textbf{Match the profile.} Most examples assume \texttt{embedded} (the HAL's
-  RAII handles need it); the scaffold defaults to \texttt{light-tasking}. The
-  example's profile is shown by \texttt{./x list} (and its \texttt{README}); pass
-  it with \texttt{-P}.
-\item \textbf{Bring board config and C natives if customized.} If the example sets
+\item \textbf{Match the profile.} The scaffold defaults to \texttt{embedded}, which
+  is what most examples assume (the HAL's RAII handles need it), so their sources
+  drop in and build. An example built for \texttt{light-tasking} (its profile is
+  shown by \texttt{./x list} and its \texttt{README}) needs the \texttt{build.sh}
+  line \texttt{ESP32S3\_RTS\_PROFILE} set to match.
+\item \textbf{Bring the board config if customized.} If the example sets
   a non-default flash/PSRAM size, copy its \texttt{board.ads} (or run
-  \texttt{esp32-ada config}); if it has C natives, copy its \texttt{glue.c}.
+  \texttt{esp32-ada config}). An example may also carry an optional
+  \texttt{glue.c} at its root for C natives --- none currently does, the boot
+  glue itself being Ada --- and that would need copying too.
 \item \textbf{Extra libraries.} If the example \texttt{with}s more of the SDK's
   \texttt{libs/} (beyond the HAL), add the matching \texttt{with "<name>.gpr";} to
   \texttt{app.gpr}.
@@ -219,17 +223,17 @@ A few things make the copy build cleanly:
 
 \cnote{There is no fixed ``project location'' and no \texttt{idf.py}: the SDK is
 found through \texttt{\$ESP32S3\_ADA\_SDK} (set by \texttt{export.sh}), so your
-project folder can live anywhere and stays portable -- check it into its own git
+project folder can live anywhere and stays portable. Check it into its own git
 repo, with no SDK paths baked into any file.}
 
 \section{Where to go next}
 
 \begin{itemize}
-\item The anatomy of an application and the runtime profiles --
+\item The anatomy of an application and the runtime profiles:
   Chapters~\ref{ch:anatomy}--\ref{ch:build}.
-\item The peripheral HAL -- start at Chapter~\ref{ch:hal}; each driver has worked
+\item The peripheral HAL: start at Chapter~\ref{ch:hal}; each driver has worked
   examples you can run with \texttt{./x run}.
-\item The Ada techniques behind it all -- the Ada Language Techniques and
+\item The Ada techniques behind it all: the Ada Language Techniques and
   Talking to Hardware chapters (Chapters~\ref{ch:embedded}
   and~\ref{ch:hardware}), including a Terminology section (\S\ref{sec:terms})
   for unfamiliar terms.

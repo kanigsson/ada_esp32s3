@@ -1,12 +1,12 @@
 \chapter{Interrupts}
 \label{ch:interrupts}
 
-The context switch in the previous chapter does not run by magic -- something
+The context switch in the previous chapter does not run by magic; something
 has to \emph{call} the scheduler. On this port that something is almost always an
-interrupt: the level-5 timer tick, or a device interrupt whose handler makes a
+interrupt: the systimer tick, or a device interrupt whose handler makes a
 higher-priority task ready. This chapter follows an interrupt from the silicon
 vector all the way to an Ada handler, and explains how \texttt{pragma
-Attach\_Handler} is supported across all three profiles -- including the
+Attach\_Handler} is supported across all three profiles, including the
 bare-board full \texttt{System.Interrupts} the \texttt{full} profile needs,
 which no stock bare-board runtime provides.
 
@@ -21,26 +21,33 @@ one, and two of those levels are special:
 \endhead
 1     & The general \emph{exception} vector (synchronous faults). No async
         interrupt is assigned here. \\
-2--3  & Device interrupts (\texttt{\_\_gnat\_level2\_vector} /
-        \texttt{\_\_gnat\_level3\_vector}). \\
-4     & \emph{Unused} -- there is no level-4 vector; \texttt{EXCSAVE\_4} is
-        borrowed as a scratch register by the level-5 vector. \\
-5     & \textbf{Kernel-reserved}: the CCOMPARE2 timer tick (interrupt 16) and the
-        cross-core IPI ``poke'' (interrupt 31). \\
-6     & \texttt{DEBUGLEVEL} -- debug exceptions: breakpoints and the
-        \texttt{DBREAK} data watchpoints (used for stack-overflow detection). \\
-7     & \texttt{NMILEVEL} -- non-maskable; not used. \\
+2--3  & \textbf{The OS band} (\texttt{\_\_gnat\_level2\_vector} /
+        \texttt{\_\_gnat\_level3\_vector}): every interrupt that talks to
+        the scheduler. The device interrupts live here, and so do the systimer
+        tick and the cross-core IPI ``poke'' (both share CPU interrupt 21, at
+        level 2). \\
+4--5  & \emph{Free for OS-oblivious handlers}: lean assembly that never
+        touches the scheduler. Nothing is installed today; the old level-5
+        vector (\texttt{xt\_highint5}) survives only as a park stub. \\
+6     & \texttt{DEBUGLEVEL} (debug exceptions: breakpoints and the
+        \texttt{DBREAK} data watchpoints, used for stack-overflow detection). \\
+7     & \texttt{NMILEVEL} (non-maskable; not used). \\
 \bottomrule
 \end{longtable}
 
-Two architectural constants shape everything below. \texttt{XCHAL\_EXCM\_LEVEL}
-is 3, so \texttt{PS.EXCM} masks only levels 1--3; levels 4--6 are ``high-level''
-interrupts with their own dedicated vectors and their own \texttt{EPC$n$/EPS$n$}
-save registers, and they keep firing even while a low-level exception is being
-taken. And the kernel owns level 5 exclusively -- no application interrupt
-priority may mask it, or it would silence the scheduler's own tick (this is why
-the Ada interrupt-priority ceilings are capped one below it; see the context-switch
-and CXD1006 discussions).
+One architectural constant shapes everything below.
+\texttt{XCHAL\_EXCM\_LEVEL} is 3, and it draws the line the whole design obeys:
+\emph{every interrupt that saves context or can trigger a task switch sits at
+or below it}. \texttt{PS.EXCM} -- which the hardware sets during every window
+over/underflow exception -- masks exactly levels 1--3. So does the raised
+\texttt{INTLEVEL} across every register-window spill. Keep all the
+scheduler-facing interrupts inside that band and no interrupt can ever observe
+a half-spilled register window. This is the FreeRTOS Xtensa port's rule, and
+this port adopted it deliberately (verified against the esp-idf source). The
+original design ran the tick at level 5, above the line -- and a level-5 tick
+can land in the middle of window-critical code and corrupt the register state.
+Levels above \texttt{EXCM\_LEVEL} remain available, but only for handlers
+that never touch the scheduler.
 
 \section{Priorities and the masking model}\index{interrupt priorities}\index{interrupt masking}
 
@@ -50,67 +57,223 @@ fixed level becomes the Ada priority its handler runs at, and conversely a task'
 ceiling becomes the \texttt{INTLEVEL} it raises while it holds a lock
 (\texttt{Enable\_Interrupts} in \texttt{s-bbcppr}). \texttt{Ada.Interrupts.Names}
 gives symbolic IDs for the slots that are free for application use:
-\texttt{Device\_L2\_0..2} (CPU interrupts 19/20/21), \texttt{Device\_L3\_0/1}
-(23/27), with ceilings \texttt{Device\_L2\_Priority} / \texttt{Device\_L3\_Priority}.
-The tick (16) and poke (31) are listed as kernel-reserved -- do not attach to
-them.
+\texttt{Device\_L2\_0/1} (CPU interrupts 19/20) and \texttt{Device\_L3\_0/1}
+(23/27), with ceilings \texttt{Device\_L2\_Priority} /
+\texttt{Device\_L3\_Priority}. Two riders on that list. First,
+\texttt{Device\_L2\_0} already has an owner: \texttt{ESP32S3.Shared\_L2}, one
+protected object that dispatches every registered service on each interrupt.
+The HAL's UART and TWAI receivers register with it, so a driver that wants
+level~2 should call \texttt{Shared\_L2.Register} rather than attach --- Ada
+allows one handler per interrupt, and a second \texttt{Attach\_Handler} is a
+\texttt{Program\_Error} at elaboration, which on a board means a boot
+loop.\index{Shared\_L2} Second, CPU interrupt 21 is the kernel's: the systimer
+alarm and the cross-core poke share it. It once had a name here, read as a free
+slot, and cost days. The name is gone --- claiming it is now a compile error
+--- and the runtime refuses a raw-literal escape at elaboration with a message
+that says whose interrupt it is.
+
+\section{What the silicon does}\index{EPC}\index{EPS}\index{EXCSAVE}\index{VECBASE}\index{rfi}
+
+Before any of our code runs, the CPU itself performs a fixed sequence. It is
+small, and everything above depends on it, so here it is in full. When an
+enabled interrupt of level $n$ (2--7) is the highest one pending:
+
+\begin{enumerate}
+  \item The hardware copies the current \texttt{PC} into \texttt{EPC$n$} and
+        the current \texttt{PS} into \texttt{EPS$n$}. Each level has its own
+        pair, so a level-3 interrupt cannot clobber the state a level-2 entry
+        is still using.
+  \item It sets \texttt{PS.INTLEVEL} to $n$, masking level $n$ and below.
+  \item It jumps to the level's fixed slot in the vector table:
+        \texttt{VECBASE} plus a per-level offset. Nothing is pushed on any
+        stack --- there is no hardware stacking on Xtensa. The vector gets the
+        CPU exactly as the interrupted code left it, registers and all.
+\end{enumerate}
+
+That last point drives the vector's first moves. The slot has \emph{no} free
+register, so its first instruction stashes \texttt{a0} in the level's
+\texttt{EXCSAVE$n$} scratch register; only then can it start saving state
+properly. From C this is the part the NVIC did for you on a Cortex-M ---
+here the eight-instruction prologue that builds the frame is ours, in
+\texttt{highint5.S}.
+
+The return trip is one instruction: \texttt{rfi $n$} restores
+\texttt{PS} from \texttt{EPS$n$} and jumps to \texttt{EPC$n$}
+\emph{atomically}. That atomicity is load-bearing: \texttt{INTLEVEL} stays
+at $n$ until the very last instruction, so there is no window in which a
+fresh interrupt could preempt a half-restored context.
+
+Two registers complete the picture. \texttt{INTERRUPT} (read-only) shows
+which of the 32 CPU interrupts are pending right now; the dispatch reads it
+to find the sources to service. \texttt{INTENABLE} gates them per core; the
+runtime sets a bit when a handler is attached. Most sources are
+\emph{level-triggered}: the CPU-side bit stays asserted until the handler
+clears the \emph{peripheral's} status register (usually write-1-to-clear),
+which is why every HAL handler acks the device, not the CPU.
+
+\section{The interrupt matrix}\index{interrupt matrix}\index{INT\_MAP}
+
+If you come from a Cortex-M, one ESP32 idea needs installing first: peripheral
+interrupts do not have fixed CPU positions. The chip has roughly a hundred
+peripheral \emph{sources} (TWAI, each GDMA channel, the systimer comparators,
+GPIO, \dots) and each core has just 32 CPU interrupts, each with a
+\emph{fixed, hardwired} level and trigger type. Between the two sits the
+\emph{interrupt matrix}: one map register per source, per core
+(\texttt{INTERRUPT\_CORE0\_*\_INT\_MAP}), holding the number of the CPU
+interrupt that source should raise.
+
+Three consequences matter in practice:
+
+\begin{itemize}
+  \item \textbf{Routing is a design decision.} A driver picks its
+        interrupt's level by picking which CPU interrupt to map its source
+        to. That is how the LCD refill moved from level 2 to level 3, and how
+        the tick moved from level 5 to level 2 --- one store to a map
+        register each.
+  \item \textbf{Sources can share.} Several sources may map to one CPU
+        interrupt; the handler then reads the peripherals to tell them apart.
+        The kernel uses this deliberately: the systimer alarm and the
+        cross-core poke share CPU interrupt 21, and the dispatch checks the
+        \texttt{FROM\_CPU} register to distinguish them.
+  \item \textbf{Not every CPU interrupt is usable.} The 32 slots are a mixed
+        bag: some are level-triggered, some edge-triggered, some are internal
+        (software) interrupts the matrix cannot drive at all. The usable
+        level-triggered OS-band slots are few --- 19/20/21 at level 2, 23/27
+        at level 3 --- which is why the allocation in
+        \texttt{Ada.Interrupts.Names} is as tight as it is. Two traps look
+        free on paper. CPU interrupt 29 is an internal software interrupt the
+        matrix cannot drive. And CPU interrupt 22 is \emph{edge}-triggered ---
+        the one edge slot at level 3 --- which is worse than useless for a
+        matrix source. A peripheral asserts a level and holds it; the edge
+        latches a pending bit that only an explicit \texttt{INTCLEAR}
+        retires, so the handler acknowledges its peripheral, returns, and is
+        re-entered at once, forever. No task runs again, no fault is raised,
+        and every peripheral register reads healthy. Measured, at the cost of
+        a day: the runtime now refuses 22 by name at elaboration.
+\end{itemize}
 
 \section{From silicon to handler}\index{interrupt vector}\index{interrupt wrapper}
 
 \texttt{start.S} points \texttt{VECBASE} at our vendored vector table before
-anything else runs, so every vector is ours. When a level-5 interrupt fires
-(say the tick), this is the path:
+anything else runs, so every vector is ours. The level-2 and level-3 vectors
+are two instantiations of one assembly macro (\texttt{gnat\_os\_vector} in
+\texttt{highint5.S}), and they mirror the FreeRTOS Xtensa port's
+\texttt{\_frxt\_int\_enter}/\texttt{\_frxt\_int\_exit} structure. When an
+OS-band interrupt fires (say the tick, on CPU interrupt 21), this is the path:
 
 \begin{enumerate}
-  \item \textbf{Vector entry} (\texttt{xt\_highint5}, \texttt{highint5.S}). The
-        CPU jumps to the level-5 slot. The handler first checks one thing
-        \emph{without touching the stack}: was the interruptee inside a window
-        over/underflow handler (\texttt{EPC\_5} in the window-vector range)? If so
-        its \texttt{a1}/SP is transiently invalid, so the tick is \emph{deferred}
-        -- push CCOMPARE2 forward and \texttt{rfi} back, letting the window
-        handler finish (the CXD8002 fix).
-  \item \textbf{Save.} Otherwise it builds an \texttt{XT\_STK} frame on the
-        interrupted task's stack and calls \texttt{\_xt\_context\_save} to spill
-        the full register state into it. (Debug is masked across this frame build
-        so the spill cannot trip the per-task stack-overflow watchpoint -- see
-        the context-switch chapter.)
-  \item \textbf{Service.} It drops to \texttt{INTLEVEL 5} and calls the Ada
-        dispatch routine -- \texttt{\_\_gnat\_timer\_interrupt} for level 5,
-        \texttt{\_\_gnat\_level3\_dispatch} / \texttt{\_\_gnat\_level2\_dispatch}
-        for the device vectors. Each reads the Xtensa \texttt{INTERRUPT} register,
-        and for a pending source it owns it calls
-        \texttt{System.BB.Interrupts.Interrupt\_Wrapper (Id)}.
+  \item \textbf{Vector entry.} The CPU jumps to the level-2 slot. The
+        vector's first instruction masks to \texttt{DEBUGLEVEL}
+        (\texttt{rsil 6}): the whole prologue is now atomic against the OS
+        band, and the frame build below cannot trip the per-task
+        stack-overflow watchpoint.
+  \item \textbf{Stack sanity net.}\index{\_\_gnat\_bad\_sp} Before touching
+        the interrupted stack, the vector checks that the interruptee's SP
+        lies in a plausible stack region: internal DRAM or the PSRAM window
+        (full-profile task stacks may live in either,
+        \S\ref{ch:static-mem}). A wild SP means the context was corrupted
+        \emph{before} this interrupt, and building the save frame through it
+        would scribble whatever it points at. The vector instead parks the
+        core, fully masked, with the bad SP and the interrupted PC preserved
+        in \texttt{\_\_gnat\_bad\_sp} (see the park-decoding traps in
+        \S\ref{ch:debug}).
+  \item \textbf{Save.} It builds an \texttt{XT\_STK} frame on the
+        interrupted stack and calls \texttt{\_xt\_context\_save} to spill the
+        full register state into it. The spill leaves
+        \texttt{WINDOWSTART = 1 << WINDOWBASE} by construction, so a plain
+        resume needs no window bookkeeping at all.
+  \item \textbf{Enter.} Still masked, it increments the per-CPU nesting
+        count (\texttt{\_\_gnat\_int\_nest}, owned entirely by the vector).
+        On the outermost entry it saves the task-side SP and hops onto the
+        per-CPU \emph{interrupt stack}, so handler frames and their spills
+        never land on task stacks.
+  \item \textbf{Service.} It sets \texttt{INTLEVEL} to
+        \texttt{XCHAL\_EXCM\_LEVEL} and calls the Ada dispatch routine
+        (\texttt{\_\_gnat\_level2\_dispatch} or
+        \texttt{\_\_gnat\_level3\_dispatch}). The dispatch reads the Xtensa
+        \texttt{INTERRUPT} register and, for each pending source it owns,
+        calls \texttt{System.BB.Interrupts.Interrupt\_Wrapper (Id)}. Because
+        every handler runs at \texttt{EXCM\_LEVEL}, OS-band handlers never
+        preempt one another; the interrupt \emph{level} decides which pending
+        source is taken first and which interrupts preempt task code.
   \item \textbf{The wrapper} (\texttt{s-bbinte.adb}) is the GNARL bridge: it
         records the interrupt being handled, raises the running task's active
-        priority to the interrupt's priority (so the ceiling protocol holds and
-        lower interrupts stay masked), runs the \emph{registered handler}, then
-        restores priority. The handler is an
-        \texttt{access procedure (Id : Interrupt\_ID)}.
-  \item \textbf{Epilogue -- the deferred switch.} Back in the vector, if the
-        dispatch made a higher-priority task ready (\texttt{Context\_Switch\_-
-        Needed}) the switch is performed \emph{here}, from the vector's clean
-        single-window context, by tail-jumping \texttt{\_\_gnat\_preempt\_-
-        dispatch}. The kernel never runs the cooperative spill from interrupt
-        context -- it sets a \texttt{Switch\_Pending} flag and lets the epilogue
-        do it (Option~A; the previous chapter).
-  \item \textbf{Resume.} If no switch is due, \texttt{\_xt\_context\_restore} +
-        \texttt{rfi 5} returns to the interruptee atomically (INTLEVEL stays high
-        until the very last instruction, closing the re-entrancy window).
+        priority to the interrupt's priority (so the ceiling protocol holds),
+        runs the \emph{registered handler}, then restores priority. The
+        handler is an \texttt{access procedure (Id : Interrupt\_ID)}.
+  \item \textbf{Epilogue: the one switch site.} Back in the vector, masked
+        again, the nesting count is decremented. Only the \emph{outermost}
+        exit may switch, and it decides by itself: it compares
+        \texttt{First\_Thread} with \texttt{Running\_Thread} and, if they
+        differ, tail-jumps \texttt{\_\_gnat\_preempt\_dispatch} from the
+        vector's clean single-window context. One guard applies: if the
+        interrupted PC lies inside vector text, the switch is deferred to the
+        next interrupt exit -- a half-entered vector's \texttt{EPC/EPS/%
+EXCSAVE} registers are still live in hardware and must not be stranded.
+  \item \textbf{Resume.} Otherwise \texttt{\_xt\_context\_restore} +
+        \texttt{rfi} returns to the interruptee atomically:
+        \texttt{INTLEVEL} stays high until the very last instruction, so
+        there is no re-entrancy window.
 \end{enumerate}
 
-A device interrupt at level 2 or 3 follows the identical shape one level down
-(\texttt{EPS\_3/EPC\_3}, \texttt{rfi 3}, etc.), and may itself be preempted by the
-level-5 tick.
+The level-3 vector is the same macro with \texttt{EPS\_3/EPC\_3} and
+\texttt{rfi 3}. Note what is \emph{not} here: no per-vector deferral flags,
+no software \texttt{WINDOWSTART} repair on the plain-resume path, and no
+special tick vector -- the tick is just another level-2 source, dispatched
+like any device interrupt.
+
+\subsection{The ceiling protocol is an invariant, not a courtesy}\index{ceiling protocol}\index{Leave\_Kernel}\index{poke}
+
+The wrapper's priority raise in step~5 is easy to read as bookkeeping for
+the handler's benefit.  It is load-bearing for the \emph{vector}: every
+kernel section ends with \texttt{Leave\_Kernel}, and \texttt{Leave\_Kernel}
+re-enables interrupts to the \emph{running thread's active priority}.  With
+the raise in place that maps back into the interrupt band and the mask
+holds; without it, the first task wakeup inside a handler drops
+\texttt{INTLEVEL} to the interrupted task's band \emph{in the middle of the
+vector}, re-opening exactly the OS-band nesting the architecture above
+forbids.
+
+This port learned that the hard way.  The cross-core \emph{poke} (the IPI
+that runs a CPU's deferred wakeups) shares the level-2 slot with the tick
+and was originally serviced \emph{before} \texttt{Interrupt\_Wrapper},
+outside the ceiling -- so under a cross-core wakeup storm the system spent
+its life in the forbidden nested regime, and the symptom was intermittent,
+maddeningly untraceable register corruption in interrupt-context code (a
+stress suite reproduced in eight seconds what months of application soaking
+never hit; the fix is eleven lines wrapping the poke in the same
+\texttt{Change\_Priority} pair the wrapper uses).  The rule it bought:
+\textbf{anything that can reach \texttt{Enter\_Kernel}/\texttt{Leave\_Kernel}
+from inside a vector must run under the interrupt's ceiling} -- there is no
+harmless amount of kernel work outside it.
+
+There is a second edge to the same invariant: the ceiling must be raised
+\emph{high enough}.  Wrapping the poke in \texttt{Change\_Priority} fixed
+\emph{where} the raise happens, but it raised to the poke slot's own level-2
+priority -- correct only while level~2 was the highest interrupt in play.
+Once the RGB-LCD bounce refill was promoted to a level-3 source (to beat its
+\textasciitilde1\,ms deadline), the \texttt{Leave\_Kernel} inside
+\texttt{Poke\_Handler} re-enabled interrupts to that level-2 band and left the
+level-3 refill \emph{unmasked}; it preempted the ceiling-restore
+\texttt{Change\_Priority} mid-requeue and self-looped a CPU's ready queue
+(\texttt{idle.Next := idle}), freezing the core -- the panel showed one
+repeated strip as \texttt{LCD\_CAM} kept cycling a stale bounce buffer.  The
+corrected ceiling is \texttt{Interrupt\_Priority'Last}, masking \emph{every}
+OS-band interrupt across the poke.  The sharpened rule: \textbf{a from-vector
+ceiling must dominate the highest interrupt level that can fire, not merely
+the level being serviced.}  A dedicated stressor now fires a software
+level-3 interrupt at \textasciitilde25\,kHz beneath the cross-core ping-pong
+to hold that regression shut.
 
 \section{Attaching a handler: two axes}\index{Attach\_Handler}\index{protected handler}
 
 It helps to keep two \emph{independent} distinctions apart. The first is
-\emph{which API layer} you attach through; the second -- which lives entirely
-inside the high-level layer -- is \emph{static versus dynamic} attachment.
+\emph{which API layer} you attach through; the second (which lives entirely
+inside the high-level layer) is \emph{static versus dynamic} attachment.
 
-\subsection{Axis 1 -- API layer (high level vs low level)}\index{Ada.Interrupts}
+\subsection{Axis 1: API layer (high level vs low level)}\index{Ada.Interrupts}
 
-\textbf{High level -- \texttt{Ada.Interrupts} / \texttt{pragma Attach\_Handler}.}
+\textbf{High level: \texttt{Ada.Interrupts} / \texttt{pragma Attach\_Handler}.}
 The portable Ada way: the handler is a protected procedure, the enclosing
 protected object's \texttt{Interrupt\_Priority} is its ceiling, and the compiler
 generates the registration and ceiling locking. This is what the GPIO HAL and the
@@ -142,16 +305,16 @@ end High;
 
 There is no \texttt{Install} call: \texttt{pragma Attach\_Handler} wires the
 handler up when \texttt{PO} elaborates. The handler is a protected procedure (no
-\texttt{Id} parameter -- it is bound to one interrupt), the count \texttt{N} is a
+\texttt{Id} parameter, since it is bound to one interrupt), the count \texttt{N} is a
 protected component rather than a bare \texttt{Volatile}, and the ceiling protocol
 serialises it against other accesses to \texttt{PO} for free. Contrast the
 hand-rolled low-level form:
 
-\textbf{Low level -- \texttt{System.BB.Interrupts.Attach\_Handler}.} The
+\textbf{Low level: \texttt{System.BB.Interrupts.Attach\_Handler}.} The
 bareboard kernel's own primitive: register a plain \texttt{access procedure (Id)}
 for an \texttt{Interrupt\_ID}, with an explicit priority. This is what
 \texttt{Interrupt\_Wrapper} ultimately calls, it is available on \emph{all}
-profiles, and it needs no protected object -- but also gives you no
+profiles, and it needs no protected object, but also gives you no
 compiler-enforced ceiling. It is the escape hatch when the portable layer is
 unavailable or unwanted:
 
@@ -177,12 +340,12 @@ package body Low is
 end Low;
 \end{lstlisting}
 
-\subsection{Axis 2 -- static vs dynamic (within the high-level layer)}\index{dynamic attachment}
+\subsection{Axis 2: static vs dynamic (within the high-level layer)}\index{dynamic attachment}
 
 Static versus dynamic is the dividing line of the \texttt{No\_Dynamic\_Attachment}
 restriction; it only concerns the high-level \texttt{Ada.Interrupts} layer.
 
-\textbf{Static -- \texttt{pragma Attach\_Handler}.} The handler is fixed at
+\textbf{Static: \texttt{pragma Attach\_Handler}.} The handler is fixed at
 compile time and installed once, automatically, when the protected object is
 elaborated. There is no run-time attach call; the compiler lowers it straight to
 \texttt{System.Interrupts.Install\_Handlers}, \emph{bypassing}
@@ -209,12 +372,12 @@ package body Blink is
 end Blink;
 \end{lstlisting}
 
-\textbf{Dynamic -- the \texttt{Ada.Interrupts} operations.} Here the handler is
+\textbf{Dynamic: the \texttt{Ada.Interrupts} operations.} Here the handler is
 attached, swapped, or detached \emph{at run time}. The protected procedure must
 first be made eligible with \texttt{pragma Interrupt\_Handler}; then
 \texttt{Attach\_Handler}, \texttt{Detach\_Handler}, \texttt{Exchange\_Handler} and
 \texttt{Current\_Handler} act on it during execution. These calls go \emph{through}
-the \texttt{Ada.Interrupts} body -- the path the bare runtime initially stubbed
+the \texttt{Ada.Interrupts} body: the path the bare runtime initially stubbed
 out (every operation raised \texttt{Program\_Error}) until a delegating
 \texttt{a-interr} body was supplied (see \emph{Why the profiles differ} below):
 
@@ -242,7 +405,7 @@ end Dyn;
 
 So the two axes compose: a high-level handler is either static (the \texttt{pragma},
 installed at elaboration) or dynamic (the run-time \texttt{Ada.Interrupts} calls),
-while the low-level \texttt{System.BB.Interrupts} primitive sits beneath both --
+while the low-level \texttt{System.BB.Interrupts} primitive sits beneath both,
 itself a run-time call, but \emph{not} the Ada \texttt{No\_Dynamic\_Attachment}
 notion of ``dynamic''.
 
@@ -255,11 +418,11 @@ that is the crux:
   \item \texttt{embedded} and \texttt{light-tasking} set \texttt{pragma Profile
         (Jorvik)}. Under a Ravenscar-family profile the compiler lowers
         \texttt{pragma Attach\_Handler} to the \emph{restricted} installation path,
-        \texttt{System.Interrupts.Install\_Restricted\_Handlers} -- which the
+        \texttt{System.Interrupts.Install\_Restricted\_Handlers}, which the
         bareboard \texttt{s-interr} provides. So it works.
   \item \texttt{full} sets \emph{no} profile pragma (its whole point is to lift
         the Jorvik restrictions). The compiler then lowers interrupt-handler
-        protected objects to the \emph{full dynamic} machinery --
+        protected objects to the \emph{full dynamic} machinery:
         \texttt{Register\_Interrupt\_Handler}, \texttt{Install\_Handlers}, and the
         \texttt{Static\_Interrupt\_Protection} / \texttt{Dynamic\_Interrupt\_-
         Protection} protected types.
@@ -269,8 +432,8 @@ that is the crux:
 which is \texttt{True} in both.) The catch is that AdaCore ships a full
 \texttt{System.Interrupts} only for hosted (POSIX) targets, where it is built on
 a signal-server task and is unportable to bare metal; \emph{no} bare-board
-runtime -- not even AdaCore's own \texttt{ravenscar-full} -- implements the
-full surface, because Ravenscar forbids dynamic attachment in the first place.
+runtime (not even AdaCore's own \texttt{ravenscar-full}) implements the
+full surface because Ravenscar forbids dynamic attachment in the first place.
 For a long time, then, a \texttt{full}-profile build of an \texttt{Ada.Interrupts}
 handler simply failed with \texttt{construct not allowed in this configuration}
 and \texttt{System.Interrupts.Register\_Interrupt\_Handler not defined}.
@@ -279,10 +442,10 @@ and \texttt{System.Interrupts.Register\_Interrupt\_Handler not defined}.
 
 That gap is now closed. \texttt{full\_overlay/gnarl/s-interr}
 is a bare-board re-implementation of the full \texttt{System.Interrupts}
-surface -- \texttt{Register\_Interrupt\_Handler}, the \texttt{Static\_-} and
+surface (\texttt{Register\_Interrupt\_Handler}, the \texttt{Static\_-} and
 \texttt{Dynamic\_Interrupt\_Protection} protected bases, \texttt{Install\_-
 Handlers} and the dynamic \texttt{Attach\_}/\texttt{Detach\_}/\texttt{Exchange\_-
-Handler} operations -- but layered on the machinery that already exists rather
+Handler} operations) but layered on the machinery that already exists rather
 than on a signal server. It only had to add the GNARL-facing surface; the hard
 parts were already done and proven (the previous sections):
 
@@ -295,8 +458,8 @@ parts were already done and proven (the previous sections):
   \item The interrupt's run priority is fixed by its Xtensa level, so the
         controller-programming step ignores the priority argument
         (\texttt{Install\_Interrupt\_Handler} marks it \texttt{Unreferenced}).
-        That is what makes the dynamic \texttt{Attach\_Handler} path -- which
-        carries no priority -- safe.
+        That is what makes the dynamic \texttt{Attach\_Handler} path, which
+        carries no priority, safe.
   \item Interrupt \emph{entries} and the POSIX.5 signal services have no
         bare-board meaning and raise \texttt{Program\_Error}.
 \end{itemize}
@@ -312,19 +475,19 @@ There is one wrinkle, and it is subtler than it first looks. The full
 compiler lowers the handler to \texttt{Install\_Handlers}), but the \emph{dynamic}
 operations go through \texttt{Ada.Interrupts}, and the bare runtime inherited the
 \emph{restricted} (\texttt{No\_Dynamic\_Attachment}) \texttt{Ada.Interrupts} body
-from the Jorvik base -- in which every operation is simply \texttt{raise
+from the Jorvik base, in which every operation is simply \texttt{raise
 Program\_Error}. So for a while static attach worked while
 \texttt{Ada.Interrupts.Attach\_Handler}, \texttt{Detach\_Handler},
 \texttt{Exchange\_Handler}, \texttt{Current\_Handler}, \texttt{Is\_Attached} and
 \texttt{Reference} all raised \texttt{Program\_Error} (the full ACATS sweep caught
-this -- \texttt{CXC3007}). The overlay now also supplies the \emph{delegating}
+this: \texttt{CXC3007}). The overlay now also supplies the \emph{delegating}
 \texttt{a-interr.adb} that forwards each operation to \texttt{System.Interrupts},
 so the full dynamic API works (\texttt{CXC3007} HW-verified \texttt{PASSED}).
 
 The genuine residual limitation is narrow: because \texttt{Configurable\_Run\_Time}
 is \texttt{True}, the front end does not generate library-level finalization, so a
-\emph{library-level} interrupt protected object's \texttt{Finalize} -- which would
-restore the previously installed handlers at program shutdown -- does not run
+\emph{library-level} interrupt protected object's \texttt{Finalize} (which would
+restore the previously installed handlers at program shutdown) does not run
 automatically. Explicit \texttt{Detach\_Handler} works; only the implicit
 restore-on-finalization of a library-level handler PO is absent. That is harmless
 on an embedded target that never exits, and the low-level
@@ -340,8 +503,8 @@ fires the level-2 and level-3 device vectors with \emph{no external wiring} by
 routing the \texttt{FROM\_CPU} interrupt-matrix sources (the same mechanism as the
 cross-core poke) to \texttt{Device\_L2\_0} and \texttt{Device\_L3\_0} and asserting
 them from software, while a low-priority victim task holds floating-point
-accumulators and a \texttt{THREADPTR} sentinel live in registers -- continually
-preempted by those two vectors \emph{and} the level-5 tick. If any vector failed
+accumulators and a \texttt{THREADPTR} sentinel live in registers, continually
+preempted by those two vectors \emph{and} the timer tick. If any vector failed
 to preserve the interrupted context, an accumulator or the sentinel comes back
 wrong. On hardware the handler counts climb and the corruption count stays zero,
 confirming all three vectors both dispatch correctly and preserve context.
@@ -351,10 +514,25 @@ port.)
 The companion \texttt{esp32s3\_full\_intr} example is the same test built under
 the \texttt{full} profile. Its job is narrower: to prove that the identical
 \texttt{pragma Attach\_Handler} protected objects now build, bind, link \emph{and
-run} against the bare-board full \texttt{System.Interrupts} described above --
+run} against the bare-board full \texttt{System.Interrupts} described above:
 the exact source that used to fail with \texttt{Register\_Interrupt\_Handler not
 defined} on \texttt{full}. On hardware it boots clean on both cores and the L2
 and L3 handler counts climb together with the clean-batch counter, with zero
-context-loss and zero faults -- so on \texttt{full}, too, the portable
+context-loss and zero faults. So on \texttt{full}, too, the portable
 \texttt{Ada.Interrupts} protected-handler form dispatches correctly and preserves
 the preempted context.
+
+A third, lighter trigger sits alongside these. \texttt{SW\_L3}
+(\texttt{CPU\_INT}~29) is a \emph{software} interrupt at level~3 --
+\texttt{wsr.intset} makes it pending and the handler acks with
+\texttt{wsr.intclear} -- so, unlike the external device slots (23/27, driven
+by the interrupt matrix), it needs no source at all: any code can synthesize
+a level-3 interrupt on demand, at whatever rate it likes. That makes it the
+cleanest way to \emph{manufacture} an OS-band coincidence for testing ---
+\texttt{esp32s3\_stress} fires it at \textasciitilde25\,kHz to land a level-3
+interrupt inside the cross-core poke window and hold the ceiling fix above
+shut. The same primitive generalizes to escalating work to interrupt
+priority from a lower context: set the bit and the handler runs preemptively,
+with bounded latency, the instant \texttt{INTLEVEL} permits -- the
+self-directed counterpart to the cross-core poke, which signals the
+\emph{other} core.

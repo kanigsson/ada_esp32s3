@@ -87,13 +87,65 @@
   keywordstyle=\color{kw}, frame=single, backgroundcolor=\color{bg},
   breaklines=true, showstringspaces=false}
 
+%  Keep a listing's lead-in line -- its caption or commentary (e.g. "fade an
+%  LED") -- on the same page as the listing it introduces: forbid a page break
+%  between that preceding line and the start of the listing.  lstlisting is built
+%  on a trivlist, which sets a NEGATIVE \@beginparpenalty that actively invites a
+%  break right before the listing; so we both raise that penalty and \nobreak the
+%  junction.  (An earlier \needspace hook reserved room for the listing but issued
+%  its forced break BETWEEN the lead-in and the listing -- widowing the very
+%  caption we want to keep with it.)  A listing longer than the page still breaks
+%  internally; only the lead-in -> first-line junction is protected.
 %  Don't let a code listing start at the very bottom of a page and break after
 %  only a line or two: require at least this many lines of room, else push the
 %  whole block to the next page.  A listing longer than this still breaks (it has
-%  to), but never orphans a tiny fragment.  Tune the line count to taste.
+%  to), but never orphans a tiny fragment.
 \usepackage{needspace}
 \usepackage{etoolbox}
 \BeforeBeginEnvironment{lstlisting}{\par\needspace{6\baselineskip}}
+
+%  A listing's lead-in caption / commentary (e.g. "fade an LED").  The key is that
+%  the \needspace runs BEFORE the caption is typeset: if the caption plus the
+%  first lines of the listing will not fit, the page breaks ABOVE the caption and
+%  the two move to the next page together -- so the caption is never widowed onto
+%  the page before its listing.  (A bare \needspace AFTER the caption, as the hook
+%  above does for un-captioned listings, would instead break between the caption
+%  and the code.)  \nopagebreak then glues the caption to the listing.
+%  The invisible \hrule contributes a box to the main vertical list, which forces
+%  the page builder to run so \pagetotal includes the just-ended paragraph / list
+%  BEFORE \needspace measures the room left.  (A bare \penalty does not reliably
+%  flush it, so a caption right after \end{description} mis-measured and slipped
+%  to the page bottom anyway.)  \needspace then pushes the caption + first listing
+%  lines to the next page together if they will not fit; \nopagebreak glues the
+%  caption to the listing.
+\newcommand{\lstcapcore}[1]{%
+  \par\hrule height 0pt\relax
+  \needspace{8\baselineskip}\noindent\textbf{#1}\nopagebreak}
+%  \lstcap: a plain caption (used for the rare non-example commentary line).
+\newcommand{\lstcap}[1]{\lstcapcore{#1}}
+%  \lstexample: an auto-numbered worked example.  The number is the section
+%  number followed by a per-section example index (e.g. "Example 16.5.1"), so it
+%  reads as <chapter>.<section>.<example> and restarts in each section.  Use it as
+%  \lstexample{<description>} -- the "Example N:" label is generated, not typed.
+\newcounter{example}
+\counterwithin{example}{section}
+\newcommand{\lstexample}[1]{%
+  \refstepcounter{example}%
+  \addcontentsline{loe}{example}{\protect\numberline{\theexample}#1}%
+  \lstcapcore{Example \theexample: #1}}
+
+%  List of Examples -- typeset by \listofexamples (placed just before the index).
+%  Each \lstexample writes a \numberline{<num>}<description> line to the .loe
+%  file; \l@example formats it like a List-of-Figures entry (dotted leader + page
+%  number), with the number column wide enough for "<chapter>.<section>.<n>".
+\makeatletter
+\newcommand{\l@example}{\@dottedtocline{1}{1.5em}{4em}}
+\newcommand{\listofexamples}{%
+  \chapter*{List of Examples}%
+  \addcontentsline{toc}{chapter}{List of Examples}%
+  \@mkboth{\MakeUppercase{List of Examples}}{\MakeUppercase{List of Examples}}%
+  \@starttoc{loe}}
+\makeatother
 
 %  raggedright so multi-line chapter titles don't get justified into ugly
 %  inter-word gaps (e.g. "Networking: GNAT.Sockets over the W5500").
@@ -134,12 +186,15 @@
 
 \tableofcontents
 
+\input{ch_preface}
+
 \mainmatter
 
 %  Part I -- the language and the lay of the land before any hardware.
 \part{Ada on Bare Metal}
 \input{ch_foundations}
 \input{ch_ada_for_c}
+\input{ch_packages}
 \input{ch_getting_started}
 \input{ch_anatomy}
 \input{ch_debugging}
@@ -162,14 +217,18 @@
 \input{ch_driver_design}
 \input{ch_tasking}
 \input{ch_suspension}
+\input{ch_lowpower}
 
 %  Part IV -- the crescendo: full subsystems built on everything above.
 \part{Building Real Systems}
 \input{ch_storage}
+\input{ch_eeprom}
+\input{ch_fram}
+\input{ch_text_io}
 \input{ch_networking}
 \input{ch_modbus}
 \input{ch_tls}
-\input{ch_lisp}
+\input{ch_wifi}
 \input{ch_asm}
 
 %  Part V -- under the hood: how the runtime is built, how the chip boots, the
@@ -177,6 +236,7 @@
 \part{Under the Hood}
 \input{ch_runtime_build}
 \input{ch_bootloader}
+\input{ch_esp_loader}
 \input{ch_production}
 \input{ch_ota}
 \input{ch_psram}
@@ -185,7 +245,10 @@
 \input{ch_performance}
 \input{ch_context_switch}
 \input{ch_interrupts}
+\input{ch_testing}
 \input{ch_acats_sweep}
+\input{ch_spark}
+\input{ch_conclusion}
 
 \appendix
 \input{ch_appendix}
@@ -193,6 +256,8 @@
 \input{ch_app_external}
 \input{ch_glossary}
 \input{ch_references}
+
+\listofexamples
 
 \printindex
 

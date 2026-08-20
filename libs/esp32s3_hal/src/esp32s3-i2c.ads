@@ -15,9 +15,13 @@ with ESP32S3.GPIO;
 --  OUTSIDE the protected lock -- the lock only arbitrates ownership, never held
 --  across the bus busy-wait.
 --
---  This first cut is a polled, single-segment master: each Write / Read is one
---  complete START..STOP transaction, up to 32 data bytes (the hardware FIFO
---  depth).  Requires a tasking runtime (Jorvik light-tasking or richer).
+--  This is a polled master.  Write / Read are each one complete START..STOP
+--  transaction, and Write_Read is one START..STOP with a REPEATED START between
+--  its write and read phases.  All three take payloads of any length: the driver
+--  refills (or drains) the 32-deep FIFO mid-transaction without releasing the bus,
+--  so length is not visible on the wire.  Requires a tasking runtime (Jorvik or
+--  richer).
+
 package ESP32S3.I2C is
 
    --  The two general-purpose I2C controllers.
@@ -29,7 +33,8 @@ package ESP32S3.I2C is
    type Byte is new Interfaces.Unsigned_8;
    type Byte_Array is array (Natural range <>) of Byte;
 
-   --  Largest single-transaction payload (the controller's TX/RX FIFO depth).
+   --  The controller's FIFO depth -- the most that moves between refills, NOT a
+   --  limit on a transaction: Write / Read / Write_Read all take any length.
    Max_Transfer : constant := 32;
 
    --  An exclusive hold on a host.  Limited (cannot be copied) and CONTROLLED:
@@ -38,6 +43,10 @@ package ESP32S3.I2C is
    --  Release stays available to hand the host back early (idempotent).  This
    --  relies on finalization -> these task-safe drivers target embedded/full.
    type Session is limited private;
+
+   --  True while S holds its host (between Acquire and Release / finalization);
+   --  the ownership guard the Write / Read preconditions below rely on.
+   function Is_Held (S : Session) return Boolean;
 
    ----------------------------------------------------------------------------
    --  One-time host configuration -- call once per host at startup, before any
@@ -71,34 +80,65 @@ package ESP32S3.I2C is
    --  Take exclusive ownership of a Setup host.  Suspends until no other task
    --  holds it.  Keep it across a whole transaction, then Release.  Raises
    --  Not_Initialized if Host was never Setup.
-   procedure Acquire (S : in out Session; Host : I2C_Host);
+   procedure Acquire (S : in out Session; Host : I2C_Host)
+   with Post => Is_Held (S);
 
    --  Master write: START, (Addr<<1 | W), Data bytes, STOP.  Success is True
    --  iff the slave ACKed the address and every byte.  Data length 0 sends an
    --  address-only probe (useful for bus scanning).  Blocking.  Raises
    --  Not_Owned unless S currently holds a host.
-   procedure Write (S        : Session;
-                    Addr      : Slave_Address;
-                    Data      : Byte_Array;
-                    Success   : out Boolean;
-                    Check_Ack : Boolean := True);
+   --
+   --  Data may be ANY length: a payload longer than the FIFO is sent in bursts
+   --  joined by the command FSM's END opcode, which pauses it with the bus still
+   --  held, so the whole write remains ONE START..STOP transaction.  That matters
+   --  for devices where a STOP means end-of-command -- an EEPROM page write, say,
+   --  which must arrive as one segment however long it is.
+   procedure Write
+     (S         : Session;
+      Addr      : Slave_Address;
+      Data      : Byte_Array;
+      Success   : out Boolean;
+      Check_Ack : Boolean := True)
+   with Pre => Is_Held (S);
 
    --  Master read: START, (Addr<<1 | R), read Data'Length bytes (ACK all but
    --  the last, NACK the last), STOP.  Success is True iff the slave ACKed the
    --  address.  Blocking.  Raises Not_Owned unless S currently holds a host.
-   procedure Read (S       : Session;
-                   Addr     : Slave_Address;
-                   Data     : out Byte_Array;
-                   Success  : out Boolean);
+   --
+   --  Data may be any length >= 1 (a longer read drains the FIFO mid-transaction,
+   --  as Write refills it); zero length returns Success => False.
+   procedure Read
+     (S : Session; Addr : Slave_Address; Data : out Byte_Array; Success : out Boolean)
+   with Pre => Is_Held (S);
+
+   --  Master combined transfer: START, (Addr<<1 | W), Tx bytes, REPEATED START,
+   --  (Addr<<1 | R), Rx bytes, STOP.  No STOP separates the two phases, so the
+   --  slave sees ONE command -- which is what a "write the register index, then
+   --  read it back" device requires, and what two back-to-back Write + Read calls
+   --  cannot express.  Success is True iff the slave ACKed throughout.  Both
+   --  lengths are unbounded; Rx'Length = 0 returns Success => False.  Blocking.
+   --  Raises Not_Owned unless S currently holds a host.
+   procedure Write_Read
+     (S       : Session;
+      Addr    : Slave_Address;
+      Tx      : Byte_Array;
+      Rx      : out Byte_Array;
+      Success : out Boolean)
+   with Pre => Is_Held (S);
 
    --  Relinquish ownership (lets a waiting task proceed).  Harmless if already
    --  released.  Always release a Session you Acquired.
-   procedure Release (S : in out Session);
+   procedure Release (S : in out Session)
+   with Post => not Is_Held (S);
 
 private
    type Session is new Ada.Finalization.Limited_Controlled with record
       Host   : I2C_Host := I2C0;
-      Active : Boolean  := False;   --  holds Host's guard
+      Active : Boolean := False;   --  holds Host's guard
    end record;
-   overriding procedure Finalize (S : in out Session);   --  auto-release on scope exit
+
+   overriding
+   procedure Finalize (S : in out Session);   --  auto-release on scope exit
+   function Is_Held (S : Session) return Boolean is (S.Active);
+
 end ESP32S3.I2C;

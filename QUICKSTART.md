@@ -17,17 +17,19 @@ repo's own scripts and host tools (a pure-Ada `elf2image` + serial flasher).
   USB-Serial-JTAG — usually labelled **USB**, not **UART**).
 - A **data-carrying** USB cable (not charge-only).
 
-**Software** — just three Alire toolchains + git. *That's the whole list*: there is
+**Software** — just three Alire toolchains (git optional). *That's the whole list*: there is
 no ESP-IDF, no esptool, and no Python in the build/flash path.
 
 ### The big picture
 
 ```
-  your Ada code  ─┐
-  Ada RTS    ──┤  ./build.sh ─► gprbuild (Alire xtensa GNAT) ─► app_main.o
-  (generated)     │             ─► link (vendored bootloader + boot glue)
-  glue.c (boot) ──┘             ─► esp_elf2image (Ada)           ─► app.bin
+  your Ada code ──┐
+  Ada RTS       ──┤  ./build.sh ─► gprbuild (Alire xtensa GNAT) ─► app_main.o
+  (generated)     │             ─► link (bare boot + vendored Xtensa support)
+  bare boot (Ada) ┘             ─► esp_elf2image (Ada)           ─► app.bin
+                                ─► our 2nd-stage bootloader      ─► bootloader.bin
                      ./flash.sh ─► esp_flash (Ada, over USB ROM) ─► board runs it
+                                   0x0 bootloader │ 0x8000 partitions │ 0x10000 app
 ```
 
 You only ever type **`./build.sh`** and **`./flash.sh`**. The Ada runtime ("RTS")
@@ -62,16 +64,43 @@ That's the only install. **No ESP-IDF, no esptool, no Python.**
 
 ## Step 2 — Get the repo (with submodules!)
 
-The runtime depends on two git submodules (`bb-runtimes`, `xtensa-dynconfig`).
-`--recurse-submodules` is **not optional**.
+Two ways in. **There are no submodules** — `bb-runtimes` and `xtensa-dynconfig`
+are vendored as ordinary directories — so nothing extra has to be fetched.
+
+Unzip the latest release (no git needed; ~11 MB, a complete build tree). Neither
+form names a version, so both keep working as releases come and go:
 
 ```sh
 cd ~
-git clone --recurse-submodules \
-    https://github.com/rowsail/ada-bare-metal-esp32s3.git
-cd ada-bare-metal-esp32s3
+gh release download --repo rowsail/ada_esp32s3 --archive=zip
+unzip ada_esp32s3-*.zip && cd ada_esp32s3-*/
 ```
-Already cloned shallow? `git submodule update --init --recursive`.
+
+Without the GitHub CLI — `/releases/latest` redirects to the current tag:
+
+```sh
+cd ~
+REPO=rowsail/ada_esp32s3
+TAG=$(curl -sSLo /dev/null -w '%{url_effective}' \
+        https://github.com/$REPO/releases/latest | sed 's|.*/||')
+curl -LO https://github.com/$REPO/archive/refs/tags/$TAG.zip
+unzip $TAG.zip && cd ada_esp32s3-${TAG#v}
+```
+
+Or clone, if you want `git pull` to bring updates:
+
+```sh
+cd ~
+git clone https://github.com/rowsail/ada_esp32s3.git
+cd ada_esp32s3
+```
+
+The book (*Bare-Metal Ada on the ESP32-S3*, PDF) is attached to the same
+release. Release assets have a stable redirect, so it needs no version either:
+
+```sh
+curl -LO https://github.com/rowsail/ada_esp32s3/releases/latest/download/Bare-Metal-Ada-on-the-ESP32-S3.pdf
+```
 
 ---
 
@@ -91,7 +120,7 @@ Already cloned shallow? `git submodule update --init --recursive`.
 Start with the GPIO0 blink (a peripheral driver written in pure Ada):
 
 ```sh
-cd ~/ada-bare-metal-esp32s3/examples/esp32s3_gpio0_blink
+cd ~/ada_esp32s3/examples/esp32s3_gpio0_blink
 ./build.sh                                 # compile + package -> app.bin
 ./flash.sh /dev/ttyACM0                    # flash over the USB ROM bootloader
 ```
@@ -169,10 +198,10 @@ your sources + thin build glue (no runtime source copied in — it references th
 via `$ESP32S3_ADA_SDK`):
 
 ```sh
-. ~/ada-bare-metal-esp32s3/export.sh       # sets ESP32S3_ADA_SDK, PATH, GPR_PROJECT_PATH
-                                           # (add to ~/.bashrc to make it permanent)
+. ~/ada_esp32s3/export.sh        # sets ESP32S3_ADA_SDK, PATH, GPR_PROJECT_PATH
+                                 # (add to ~/.bashrc to make it permanent)
 mkdir ~/myblink && cd ~/myblink
-esp32-ada init                             # scaffold app.gpr, board.ads, src/main.adb, glue
+esp32-ada init                   # scaffold app.gpr, board.ads, src/main.adb, .vscode
 # ... edit src/main.adb ...
 esp32-ada run -p /dev/ttyACM0              # build + flash + monitor
 ```
@@ -182,7 +211,7 @@ esp32-ada run -p /dev/ttyACM0              # build + flash + monitor
 The new folder looks like:
 
 ```
-myblink/  app.gpr  board.ads  build.sh  flash.sh  src/main.adb  main/{glue.c,build_ada.sh}  .vscode/
+myblink/  app.gpr  board.ads  build.sh  flash.sh  .gitignore  src/main.adb  .vscode/
 ```
 
 `app.gpr` does `with "esp32s3_rts.gpr"`, resolved via `GPR_PROJECT_PATH` (set by
@@ -195,7 +224,7 @@ hard-coded path. The project owns its own `board.ads` (Step 6), edited with
 ## Everyday workflow & tips
 
 - **Edit Ada and rebuild:** just `./build.sh` again, then `./flash.sh`.
-- **Force the Ada to rebuild:** `rm -f main/app_main.o` then `./build.sh`.
+- **Force the Ada to rebuild:** `rm -f obj/app_main.o` then `./build.sh`.
 - **Force the runtime to regenerate** (e.g. after a toolchain change):
   `rm -rf crates/esp32s3_rts/*-esp32s3`.
 - **Pick a different port:** pass it to flash, e.g. `./flash.sh /dev/ttyACM1`.
@@ -209,7 +238,7 @@ hard-coded path. The project owns its own `board.ads` (Step 6), edited with
 | Symptom | Cause / fix |
 |---|---|
 | `gprbuild` / cross-GNAT not found | A toolchain is missing — redo Step 1, check `alr toolchain`. |
-| `XTENSA_GNU_CONFIG unset` / missing `bb-runtimes` | Submodules weren't fetched — `git submodule update --init --recursive`. |
+| `XTENSA_GNU_CONFIG unset` / missing `bb-runtimes` | Not a submodule issue (there are none): the tree is incomplete, or `xtensa-dynconfig` hasn't been built — the first build does that and needs a host C compiler. |
 | `Permission denied` on `/dev/ttyACM0` | Add yourself to `dialout` (Step 3) and log out/in. |
 | No `/dev/ttyACM0` appears | Use the **native USB** port (not UART); try another cable; check `dmesg \| tail`. |
 | Flash never connects | Hold **BOOT**, tap **RESET**, release **BOOT** to force download mode, then `./flash.sh`. |
@@ -227,8 +256,8 @@ wget .../alr-2.1.0-bin-x86_64-linux.zip && unzip -d ~/alire alr-*.zip
 export PATH="$HOME/alire/bin:$PATH"
 alr toolchain --select gnat_native gprbuild
 alr toolchain --select gnat_xtensa_esp32_elf
-git clone --recurse-submodules https://github.com/rowsail/ada-bare-metal-esp32s3.git
-cd ada-bare-metal-esp32s3
+git clone https://github.com/rowsail/ada_esp32s3.git   # or unzip a release
+cd ada_esp32s3
 sudo usermod -aG dialout $USER          # then log out/in
 
 # --- build, flash, watch an example ---
@@ -238,7 +267,7 @@ cd examples/esp32s3_gpio0_blink
 screen /dev/ttyACM0 115200              # Ctrl-A K to quit
 
 # --- or start your own app in any folder ---
-. ~/ada-bare-metal-esp32s3/export.sh    # ESP32S3_ADA_SDK + esp32-ada on PATH
+. ~/ada_esp32s3/export.sh               # ESP32S3_ADA_SDK + esp32-ada on PATH
 mkdir ~/myblink && cd ~/myblink && esp32-ada init
 esp32-ada run -p /dev/ttyACM0           # build + flash + monitor
 ```

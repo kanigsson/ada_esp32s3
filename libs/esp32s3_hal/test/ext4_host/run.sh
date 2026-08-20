@@ -49,7 +49,7 @@ run_scenario() { # $1 = scenario, $2 = label
 
 # Scenarios mirror examples/esp32s3_ext4_write and the re-run drift hunt.
 echo "journaled:"
-for S in one two rerun battery dirty_battery stream; do fresh; run_scenario "$S" "$S"; done
+for S in one two rerun battery dirty_battery dup stream; do fresh; run_scenario "$S" "$S"; done
 grep -h '^stream:' /tmp/ext4_host.out | sed 's/^/      /'
 
 echo "double-indirect (Append/Truncate/Unlink > 4 MiB):"
@@ -57,6 +57,11 @@ for S in dindirect dtrunc dunlink; do
    fresh; run_scenario "$S" "$S"
    grep -hE "^(dindirect|dtrunc|dunlink):" /tmp/ext4_host.out | sed 's/^/      /'
 done
+
+echo "directory growth (hundreds of names -> multi-block dir):"
+fresh; run_scenario dirgrow dirgrow
+grep -h '^dirgrow:' /tmp/ext4_host.out | sed 's/^/      /'
+
 
 echo "no-journal:"
 for S in one two battery stream; do fresh_nojournal; run_scenario "$S" "$S"; done

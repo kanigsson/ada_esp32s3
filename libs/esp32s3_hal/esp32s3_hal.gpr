@@ -48,10 +48,13 @@ project ESP32S3_HAL is
    --  No_Finalization, so they are excluded there; light-tasking keeps GPIO, RNG
    --  and Temperature.  The ext4 filesystem (src/ext4, ESP32S3.Ext4.*) uses
    --  exceptions + finalization + secondary stack, so it is an embedded/full-only
-   --  source directory (not visible under light-tasking at all).
+   --  source directory (not visible under light-tasking at all) -- and so are
+   --  the FAT16 filesystem (src/fat16, ESP32S3.Fat16.*) and the ESP serial
+   --  bootloader client (src/esp_loader, ESP32S3.Esp_Loader.*), for the same
+   --  reason.
    case Profile is
       when "light-tasking" =>
-         for Source_Dirs use ("src", "svd");
+         for Source_Dirs use ("src", "src/eeprom", "src/fram", "svd");
          for Excluded_Source_Files use
            ("esp32s3-pcf85063a.ads",   "esp32s3-pcf85063a.adb",
             "esp32s3-pcf85063a-interrupts.ads",
@@ -59,7 +62,50 @@ project ESP32S3_HAL is
             "esp32s3-qmi8658c.ads",     "esp32s3-qmi8658c.adb",
             "esp32s3-qmi8658c-interrupts.ads",
             "esp32s3-qmi8658c-interrupts.adb",
+            "esp32s3-gt911.ads",        "esp32s3-gt911.adb",
+            "esp32s3-gt911-interrupts.ads",
+            "esp32s3-gt911-interrupts.adb",
             "esp32s3-sht41.ads",        "esp32s3-sht41.adb",
+            "esp32s3-eeprom_24c.ads",
+            "esp32s3-eeprom_24c-driver.ads",
+            "esp32s3-eeprom_24c-driver.adb",
+            "esp32s3-eeprom_24c-at24c01.ads",
+            "esp32s3-eeprom_24c-at24c02.ads",
+            "esp32s3-eeprom_24c-lc1026.ads",
+            "esp32s3-eeprom_24c-m24128.ads",
+            "esp32s3-eeprom_24c-m24256.ads",
+            "esp32s3-eeprom_24c-m24512.ads",
+            "esp32s3-eeprom_24c-m24c01.ads",
+            "esp32s3-eeprom_24c-m24c02.ads",
+            "esp32s3-eeprom_24c-m24c04.ads",
+            "esp32s3-eeprom_24c-m24c08.ads",
+            "esp32s3-eeprom_24c-m24c16.ads",
+            "esp32s3-eeprom_24c-m24c32.ads",
+            "esp32s3-eeprom_24c-m24c64.ads",
+            "esp32s3-eeprom_24c-m24m01.ads",
+            "esp32s3-eeprom_24c-m24m02.ads",
+            "esp32s3-fram_i2c.ads",
+            "esp32s3-fram_i2c-driver.ads",
+            "esp32s3-fram_i2c-driver.adb",
+            "esp32s3-fram_i2c-kbit_4.ads",
+            "esp32s3-fram_i2c-kbit_16.ads",
+            "esp32s3-fram_i2c-kbit_64.ads",
+            "esp32s3-fram_i2c-kbit_128.ads",
+            "esp32s3-fram_i2c-kbit_256.ads",
+            "esp32s3-fram_i2c-kbit_512.ads",
+            "esp32s3-fram_i2c-mbit_1.ads",
+            "esp32s3-fram_spi.ads",
+            "esp32s3-fram_spi-driver.ads",
+            "esp32s3-fram_spi-driver.adb",
+            "esp32s3-fram_spi-kbit_4.ads",
+            "esp32s3-fram_spi-kbit_16.ads",
+            "esp32s3-fram_spi-kbit_64.ads",
+            "esp32s3-fram_spi-kbit_128.ads",
+            "esp32s3-fram_spi-kbit_256.ads",
+            "esp32s3-fram_spi-kbit_512.ads",
+            "esp32s3-fram_spi-mbit_1.ads",
+            "esp32s3-fram_spi-mbit_2.ads",
+            "esp32s3-fram_spi-mbit_4.ads",
             "esp32s3-tca9555.ads",      "esp32s3-tca9555.adb",
             "esp32s3-tca9555-interrupts.ads",
             "esp32s3-tca9555-interrupts.adb",
@@ -67,6 +113,7 @@ project ESP32S3_HAL is
             "esp32s3-st7789.ads",       "esp32s3-st7789.adb",
             "esp32s3-st7789-text.ads",  "esp32s3-st7789-text.adb",
             "esp32s3-st7789-fonts.ads",
+            "esp32s3-hc595.ads",        "esp32s3-hc595.adb",
             "esp32s3-gps.ads",          "esp32s3-gps.adb",
             "esp32s3-gps-nmea.ads",     "esp32s3-gps-nmea.adb",
             "esp32s3-gps-l76k.ads",     "esp32s3-gps-l76k.adb",
@@ -102,6 +149,7 @@ project ESP32S3_HAL is
             "esp32s3-w5500-net_device.ads", "esp32s3-w5500-net_device.adb",
             "net_devices.ads",
             "net_routes.ads",          "net_routes.adb",
+            "net_resolver.ads",        "net_resolver.adb",
             "gnat-sockets.ads",        "gnat-sockets.adb",
             "dns_client.ads",          "dns_client.adb",
             "ntp_client.ads",          "ntp_client.adb",
@@ -110,7 +158,9 @@ project ESP32S3_HAL is
             "modbus-master.ads",       "modbus-master.adb",
             "modbus-slave.ads",        "modbus-slave.adb");
       when "embedded" | "full" =>
-         for Source_Dirs use ("src", "svd", "src/ext4");
+         for Source_Dirs use
+           ("src", "src/eeprom", "src/fram", "svd",
+            "src/ext4", "src/fat16", "src/esp_loader");
    end case;
 
    package Compiler is

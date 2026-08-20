@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting the code &middot; Bare-Metal Ada on the ESP32-S3</title>
+<meta name="description" content="Two ways in: unzip a tagged release, or clone the repository. There are no submodules to remember &mdash; whatever the older instructions say.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="masthead">
+  <div class="masthead-inner">
+    <a class="brand" href="index.html"><img class="logo" src="ada.svg" alt="" width="30" height="30">Bare-Metal Ada on the ESP32-S3</a>
+    <span class="tagline">A step-by-step guide to running Ada on the ESP32-S3 with no ESP-IDF, no FreeRTOS, and no Python.</span>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <main>
+    <nav class="pager-top"><a href="02-toolchain.html">&larr; Installing the toolchain</a><a href="04-board.html">Board and serial port &rarr;</a></nav>
+    <p class="eyebrow">Step 03 of 56</p>
+    <h1>Getting the code</h1>
+    <p class="lede">Two ways in: unzip a tagged release, or clone the repository. There are no submodules to remember &mdash; whatever the older instructions say.</p>
+
+<h2>Where it lives</h2>
+
+<table>
+  <tbody>
+    <tr><td><strong>Repository</strong></td>
+        <td><a href="https://github.com/rowsail/ada_esp32s3">github.com/rowsail/ada_esp32s3</a></td></tr>
+    <tr><td><strong>Releases</strong></td>
+        <td><a href="https://github.com/rowsail/ada_esp32s3/releases">/releases</a> &mdash; tagged source archives, and the book</td></tr>
+    <tr><td><strong>The book</strong></td>
+        <td><em>Bare-Metal Ada on the ESP32-S3</em>, a ~1.7&nbsp;MB PDF attached to the latest release &mdash; the long-form companion to this guide</td></tr>
+  </tbody>
+</table>
+
+<p class="note">This guide gets you running and explains each driver. The
+<strong>book</strong> is the design write-up behind it: the kernel and context
+switch, the interrupt model, the filesystems, the ACATS work, the full-profile
+limitations. Download it from the release page rather than building the LaTeX
+&mdash; <code>book/main.pdf</code> is gitignored, so a fresh checkout does not
+contain it.</p>
+
+<h2>Option A: unzip the latest release</h2>
+
+<p>Neither of these names a version, so they keep working as releases come and
+go. With the GitHub CLI:</p>
+
+<pre><code>gh release download --repo rowsail/ada_esp32s3 --archive=zip
+unzip ada_esp32s3-*.zip &amp;&amp; cd ada_esp32s3-*/</code></pre>
+
+<p>Or with nothing but <code>curl</code> and <code>unzip</code> &mdash;
+<code>/releases/latest</code> redirects to the current tag, so you can read the
+tag off the redirect and fetch that archive:</p>
+
+<pre><code>REPO=rowsail/ada_esp32s3
+TAG=$(curl -sSLo /dev/null -w '%{url_effective}'         https://github.com/$REPO/releases/latest | sed 's|.*/||')
+curl -LO https://github.com/$REPO/archive/refs/tags/$TAG.zip
+unzip $TAG.zip &amp;&amp; cd ada_esp32s3-${TAG#v}</code></pre>
+
+<p>About 11&nbsp;MB, and it is a complete build tree &mdash; every file the tag
+contains, symlinks included. No git required, and you get a fixed, known
+version. If you only want to build and run, this is the simplest route.</p>
+
+<h2>Getting the book without a version either</h2>
+
+<p>Release <em>assets</em> have a stable redirect, so the PDF needs no tag at
+all:</p>
+
+<pre><code>curl -LO https://github.com/rowsail/ada_esp32s3/releases/latest/download/Bare-Metal-Ada-on-the-ESP32-S3.pdf
+
+# or:
+gh release download --repo rowsail/ada_esp32s3 --pattern '*.pdf'</code></pre>
+
+<h2>Option B: clone</h2>
+
+<pre><code>git clone https://github.com/rowsail/ada_esp32s3.git
+cd ada_esp32s3</code></pre>
+
+<p>Choose this if you want <code>git pull</code> to bring updates, or intend to
+change anything and send it back.</p>
+
+<p class="warn"><strong>You do not need <code>--recurse-submodules</code>.</strong>
+The repository has no submodules &mdash; there is no <code>.gitmodules</code>
+file, and <code>git submodule status</code> prints nothing.
+<code>crates/bb-runtimes</code> (1,541 files) and
+<code>crates/xtensa-dynconfig</code> are vendored as ordinary tracked
+directories. Older instructions in <code>QUICKSTART.md</code>, the README and the
+book still say the flag is "not optional"; passing it is harmless, but nothing
+breaks without it, and no amount of <code>git submodule update</code> will fix a
+build problem.</p>
+
+<h2>What the two vendored directories are</h2>
+
+<ul>
+  <li><strong><code>crates/bb-runtimes</code></strong> &mdash; AdaCore's
+      bare-board runtime sources, forked here to add an <code>esp32s3</code>
+      board. This is the raw material the Ada runtime is generated from
+      (<a href="54-runtime.html">step 54</a>).</li>
+  <li><strong><code>crates/xtensa-dynconfig</code></strong> &mdash; the Xtensa
+      core-configuration plugin GNAT's Xtensa back end loads to learn the shape
+      of this core. Building it is what needs a host C compiler, and it happens
+      once.</li>
+</ul>
+
+<h2>What is in the tree</h2>
+
+<pre><code>crates/
+  esp32s3_rts/      the GNAT runtime crate (3 profiles) + gen_runtime.sh
+  bb-runtimes/      AdaCore bb-runtimes fork with the esp32s3 board
+  xtensa-dynconfig/ the Xtensa core-config plugin the toolchain needs
+libs/
+  esp32s3_hal/      the peripheral HAL + the pure-Ada ext4/FAT16 filesystems
+  tls/              the pure-Ada TLS 1.3 stack
+  esp32s3_wifi/     the Wi-Fi driver
+examples/           96 flashable examples (each owns its board.ads)
+  common/bare/      the shared FreeRTOS-free boot (bootloader, start.S, glue)
+book/               the long-form guide (LaTeX sources)
+x, export.sh        the ./x dispatcher and the esp32-ada launcher</code></pre>
+
+<p>Two entry points matter for now. <code>./x</code> at the root drives every
+example <em>inside</em> the tree. <code>export.sh</code> turns the tree into an
+SDK you can build your own projects against from anywhere on disk &mdash; that is
+<a href="10-own-project.html">step 10</a>.</p>
+
+<p class="note">Nothing is downloaded at build time except the Alire toolchains.
+The one exception is the optional Wi-Fi driver, whose lower-MAC and PHY blobs are
+Apache-2.0 binaries fetched (not committed) by
+<code>tools/fetch-wifi-blobs.sh</code>, pinned to exact upstream commits and
+verified by sha256.</p>
+    <nav class="pager">
+      <a class="prev" href="02-toolchain.html"><span class="dir">&larr; Previous</span><span class="name">Installing the toolchain</span></a>
+      <a class="next" href="04-board.html"><span class="dir">Next &rarr;</span><span class="name">Board and serial port</span></a>
+    </nav>
+
+  </main>
+
+  <!-- After <main> in the source on purpose: on a narrow screen the nav then
+       falls BELOW the article instead of pushing it off the first screen.  On
+       wide screens the grid placement below puts it back on the left. -->
+  <nav class="toc" aria-label="Guide contents">
+    <a class="home" href="index.html">&larr; Guide home</a>
+    <h2>The steps</h2>
+    <ol>
+      <li class="toc-group">
+        <details open>
+          <summary>Getting started<span class="toc-range">1&ndash;12</span></summary>
+          <ol>
+            <li><a href="01-what-you-need.html" data-step="01">What you need</a></li>
+            <li><a href="02-toolchain.html" data-step="02">Installing the toolchain</a></li>
+            <li class="current"><a href="03-clone.html" data-step="03" aria-current="page">Getting the code</a></li>
+            <li><a href="04-board.html" data-step="04">Board and serial port</a></li>
+            <li><a href="05-first-blink.html" data-step="05">Your first blink</a></li>
+            <li><a href="06-anatomy.html" data-step="06">Reset to Main</a></li>
+            <li><a href="07-build.html" data-step="07">What a build does</a></li>
+            <li><a href="08-profiles.html" data-step="08">Runtime profiles</a></li>
+            <li><a href="09-board-config.html" data-step="09">Board configuration</a></li>
+            <li><a href="10-own-project.html" data-step="10">Your own project</a></li>
+            <li><a href="11-hal.html" data-step="11">Talking to hardware</a></li>
+            <li><a href="12-examples.html" data-step="12">The examples</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Chip peripherals<span class="toc-range">13&ndash;29</span></summary>
+          <ol>
+            <li><a href="13-gpio.html" data-step="13">GPIO in depth</a></li>
+            <li><a href="14-i2c.html" data-step="14">I2C in depth</a></li>
+            <li><a href="15-spi.html" data-step="15">SPI in depth</a></li>
+            <li><a href="16-uart.html" data-step="16">UART in depth</a></li>
+            <li><a href="17-gdma.html" data-step="17">GDMA</a></li>
+            <li><a href="18-i2s.html" data-step="18">I2S audio</a></li>
+            <li><a href="19-lcd.html" data-step="19">LCD (i80 / RGB)</a></li>
+            <li><a href="20-twai.html" data-step="20">TWAI (CAN)</a></li>
+            <li><a href="21-rmt.html" data-step="21">RMT pulses</a></li>
+            <li><a href="22-ledc-sdm.html" data-step="22">LEDC &amp; sigma-delta</a></li>
+            <li><a href="23-mcpwm.html" data-step="23">MCPWM</a></li>
+            <li><a href="24-timers-pcnt.html" data-step="24">Timers &amp; pulse counting</a></li>
+            <li><a href="25-analog.html" data-step="25">ADC &amp; touch</a></li>
+            <li><a href="26-rtc.html" data-step="26">RTC, hold &amp; deep sleep</a></li>
+            <li><a href="27-crypto.html" data-step="27">Crypto &amp; RNG</a></li>
+            <li><a href="28-sd.html" data-step="28">SD cards</a></li>
+            <li><a href="29-chip-id.html" data-step="29">Temperature &amp; MAC</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>External devices<span class="toc-range">30&ndash;39</span></summary>
+          <ol>
+            <li><a href="30-display-touch.html" data-step="30">Display &amp; touch</a></li>
+            <li><a href="31-es8311.html" data-step="31">ES8311 codec</a></li>
+            <li><a href="32-sensors.html" data-step="32">IMU &amp; environment</a></li>
+            <li><a href="33-pcf85063a.html" data-step="33">PCF85063A RTC</a></li>
+            <li><a href="34-expanders.html" data-step="34">Port expanders</a></li>
+            <li><a href="35-tx1812.html" data-step="35">TX1812 LEDs</a></li>
+            <li><a href="36-memory.html" data-step="36">Flash, EEPROM &amp; FRAM</a></li>
+            <li><a href="37-tlv2556.html" data-step="37">TLV2556 ADC</a></li>
+            <li><a href="38-gps.html" data-step="38">GPS receiver</a></li>
+            <li><a href="39-w5500.html" data-step="39">W5500 Ethernet</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Networking<span class="toc-range">40&ndash;45</span></summary>
+          <ol>
+            <li><a href="40-net-stack.html" data-step="40">The network stack</a></li>
+            <li><a href="41-dns-ntp.html" data-step="41">DNS &amp; NTP</a></li>
+            <li><a href="42-tls.html" data-step="42">TLS 1.3</a></li>
+            <li><a href="43-wifi.html" data-step="43">Wi-Fi</a></li>
+            <li><a href="44-modbus.html" data-step="44">Modbus TCP</a></li>
+            <li><a href="45-ftp.html" data-step="45">FTP</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Storage &amp; files<span class="toc-range">46&ndash;48</span></summary>
+          <ol>
+            <li><a href="46-block-dev.html" data-step="46">Block devices &amp; wear levelling</a></li>
+            <li><a href="47-ext4.html" data-step="47">ext4 filesystem</a></li>
+            <li><a href="48-fat16.html" data-step="48">FAT16</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Text &amp; tooling<span class="toc-range">49&ndash;52</span></summary>
+          <ol>
+            <li><a href="49-console-fonts.html" data-step="49">Console, text &amp; fonts</a></li>
+            <li><a href="50-esp-loader.html" data-step="50">Programming another ESP32</a></li>
+            <li><a href="51-simd.html" data-step="51">SIMD (PIE)</a></li>
+            <li><a href="52-stack-usage.html" data-step="52">Stack measurement</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Testing &amp; proof<span class="toc-range">53&ndash;54</span></summary>
+          <ol>
+            <li><a href="53-testing.html" data-step="53">Testing &amp; proof</a></li>
+            <li><a href="54-runtime.html" data-step="54">The runtime itself</a></li>
+          </ol>
+        </details>
+      </li>
+      <li class="toc-group">
+        <details>
+          <summary>Debugging<span class="toc-range">55&ndash;56</span></summary>
+          <ol>
+            <li><a href="55-debugging.html" data-step="55">Debugging</a></li>
+            <li><a href="56-troubleshooting.html" data-step="56">Troubleshooting &amp; next steps</a></li>
+          </ol>
+        </details>
+      </li>
+    </ol>
+  </nav>
+
+</div>
+
+</body>
+</html>

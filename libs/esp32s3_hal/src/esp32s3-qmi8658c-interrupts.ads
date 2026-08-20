@@ -13,6 +13,7 @@ with ESP32S3.GPIO.Interrupts;
 --  The Action runs in interrupt context (see ESP32S3.GPIO.Interrupts): keep it
 --  short -- set a Suspension_Object or bump an Atomic flag, then do the I2C work
 --  (reading the samples / status) in a normal task.
+
 package ESP32S3.QMI8658C.Interrupts is
 
    --  The per-pin handler type (see ESP32S3.GPIO.Interrupts).
@@ -20,7 +21,7 @@ package ESP32S3.QMI8658C.Interrupts is
 
    --  Configure Dev's INT pin as a pulled-down input and deliver a rising-edge
    --  interrupt to Action whenever INT asserts.  No-op if Dev was set up with
-   --  No_Pin.  Routes the GPIO source to the runtime's level-3 device slot on
+   --  No_Pin.  Routes the GPIO source to the runtime's level-2 device slot on
    --  first use (done by ESP32S3.GPIO.Interrupts).
    procedure Attach (Dev : Device; Action : Callback);
 

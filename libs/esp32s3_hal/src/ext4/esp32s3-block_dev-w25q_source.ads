@@ -22,6 +22,7 @@ with ESP32S3.W25Q;
 --  Source must be Configure'd, and the Source must outlive the returned Device.
 --  Single-threaded use (one Source feeds one filesystem), like the ext4 stack
 --  itself.  (Embedded/full only -- pulls in the finalization-based SPI stack.)
+
 package ESP32S3.Block_Dev.W25Q_Source is
 
    --  512-byte block-device sectors per 4 KB flash erase sector.
@@ -40,9 +41,8 @@ package ESP32S3.Block_Dev.W25Q_Source is
    --  source, Block_Dev.WL, the filesystem -- sizes itself to whatever part is
    --  fitted.  Raises Unknown_Capacity if the chip's density code is not
    --  recognised (absent / mis-wired / non-standard part).
-   procedure Configure (Src            : in out Source;
-                        Flash          : ESP32S3.W25Q.Flash;
-                        Capacity_Bytes : ESP32S3.W25Q.Address := 0);
+   procedure Configure
+     (Src : in out Source; Flash : ESP32S3.W25Q.Flash; Capacity_Bytes : ESP32S3.W25Q.Address := 0);
 
    --  Auto-detect could not determine the chip size.
    Unknown_Capacity : exception;
@@ -51,8 +51,7 @@ package ESP32S3.Block_Dev.W25Q_Source is
    function Make (Src : not null access Source) return Device;
 
 private
-   subtype Block_Buffer is
-     ESP32S3.W25Q.Byte_Array (0 .. ESP32S3.W25Q.Sector_Size - 1);
+   subtype Block_Buffer is ESP32S3.W25Q.Byte_Array (0 .. ESP32S3.W25Q.Sector_Size - 1);
 
    type Source is limited record
       Flash : ESP32S3.W25Q.Flash;

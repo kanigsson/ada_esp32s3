@@ -47,7 +47,9 @@ procedure Ext4_Host is
       Read  => FRead'Unrestricted_Access,
       Write => FWrite'Unrestricted_Access,
       Count => FCount'Unrestricted_Access,
-      Erase => null);
+      Erase => null,
+      Read_Run => null,
+      Write_Run => null);
 
    M        : ESP32S3.Ext4.FS.Mount;
    Scenario : constant String := (if Argument_Count >= 2 then Argument (2) else "two");
@@ -245,6 +247,51 @@ begin
       M.Commit;
       Put_Line ("dunlink: 5 MB double-indirect file created + unlinked");
       M.Close;
+
+   elsif Scenario = "dirgrow" then
+      --  Fill a directory far past its first 4 KiB block -- the NOAA-mirror
+      --  shape (hundreds of ~20-char names) that used to die with "directory
+      --  full".  400 names at rec_len 28 is ~3 blocks of dirents; verify
+      --  every name still resolves, then punch holes and re-create through
+      --  the freed slack, and leave the tree for e2fsck to judge.
+      declare
+         Missing : Natural := 0;
+         Ino     : Inode_Number;
+      begin
+         M.Mkdir ("/", "noaa");
+         for I in 1 .. 400 loop
+            Make_File ("/noaa", "fax_chart_" & I'Image (2 .. I'Image'Last) & ".TIF");
+         end loop;
+         M.Commit;
+
+         for I in 1 .. 400 loop
+            Ino := M.Lookup ("/noaa/fax_chart_" & I'Image (2 .. I'Image'Last) & ".TIF");
+            if Ino = 0 then
+               Missing := Missing + 1;
+            end if;
+         end loop;
+
+         --  Replace a slice of them (the mirror's update pattern: unlink,
+         --  create anew) so growth coexists with slot reuse.
+         for I in 100 .. 200 loop
+            M.Unlink ("/noaa", "fax_chart_" & I'Image (2 .. I'Image'Last) & ".TIF");
+         end loop;
+         for I in 100 .. 200 loop
+            Make_File ("/noaa", "fax_chart_" & I'Image (2 .. I'Image'Last) & ".TIF");
+         end loop;
+         M.Commit;
+
+         for I in 1 .. 400 loop
+            Ino := M.Lookup ("/noaa/fax_chart_" & I'Image (2 .. I'Image'Last) & ".TIF");
+            if Ino = 0 then
+               Missing := Missing + 1;
+            end if;
+         end loop;
+
+         Put_Line ("dirgrow: 400 files + 101 replaced, missing"
+                   & Missing'Image);
+      end;
+      M.Close;
    end if;
 
    if Scenario = "dirty_battery" then
@@ -275,6 +322,46 @@ begin
       M.Rename ("/", "ada_tmp.txt", "/", "ada_renamed.txt");
       Make_File ("/", "ada_del.txt");
       M.Unlink ("/", "ada_del.txt");
+      M.Commit;
+      M.Close;
+   end if;
+
+   if Scenario = "dup" then
+      --  Duplicate-name rejection: creating a name that already exists must raise
+      --  Use_Error, not silently append a second dirent. e2fsck then confirms the
+      --  directory stayed clean (a duplicate would be flagged).
+      Make_File ("/", "dup.txt");
+      M.Mkdir ("/", "dupdir");
+      M.Commit;
+      declare
+         procedure Reject (What : String) is
+         begin
+            Put_Line ("[host] dup: " & What & " did NOT raise (BUG)");
+            Set_Exit_Status (Failure);
+         end Reject;
+      begin
+         begin
+            declare
+               N : constant Inode_Number := M.Create_File ("/", "dup.txt");
+               pragma Unreferenced (N);
+            begin
+               Reject ("re-create existing file");
+            end;
+         exception when ESP32S3.Ext4.Use_Error => null;
+         end;
+
+         begin
+            M.Mkdir ("/", "dupdir");
+            Reject ("re-mkdir existing dir");
+         exception when ESP32S3.Ext4.Use_Error => null;
+         end;
+
+         begin
+            M.Mkdir ("/", "dup.txt");    --  collides with the existing file
+            Reject ("mkdir over existing file");
+         exception when ESP32S3.Ext4.Use_Error => null;
+         end;
+      end;
       M.Commit;
       M.Close;
    end if;

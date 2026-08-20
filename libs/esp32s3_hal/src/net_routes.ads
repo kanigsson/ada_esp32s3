@@ -15,6 +15,7 @@ with Net_Devices;
 --
 --  Liveness is injected (Configure) rather than wired to a specific stack, so the
 --  table is pure logic and host-testable with a mock up-state.
+
 package Net_Routes with SPARK_Mode => On is
 
    subtype Interface_Id is Net_Devices.Interface_Id;
@@ -22,25 +23,23 @@ package Net_Routes with SPARK_Mode => On is
    --  Is interface Id usable right now?  Supplied by the caller -- the facade wires
    --  this to Net_Devices.Device.Is_Up through its registry.  Must be library-level
    --  and closure-free (bare-metal callback rules).
-   --
-   --  SPARK models the callback as a pure function of Id (an access-to-function
-   --  has no side effects), so within a single Resolve the up-state is fixed --
-   --  which is what lets Resolve's selection be reasoned about (a route's liveness
-   --  does not change mid-walk).
    type Up_Query is access function (Id : Interface_Id) return Boolean;
 
    procedure Configure (Is_Up : Up_Query);
 
    --  Add a route: destinations matching Dest under Mask go out Iface.  Lower
    --  Metric wins among equally-specific routes.
-   procedure Add_Route (Dest, Mask : Net_Devices.IPv4_Address;
-                        Iface : Interface_Id; Metric : Natural := 100);
+   procedure Add_Route
+     (Dest, Mask : Net_Devices.IPv4_Address; Iface : Interface_Id; Metric : Natural := 100)
+   with Post => Has_Routes;
 
    --  Shorthand for a 0.0.0.0/0 default route out Iface.
-   procedure Set_Default (Iface : Interface_Id; Metric : Natural := 100);
+   procedure Set_Default (Iface : Interface_Id; Metric : Natural := 100)
+   with Post => Has_Routes;
 
    --  Drop all routes (reconfiguration / tests).
-   procedure Clear;
+   procedure Clear
+   with Post => not Has_Routes;
 
    --  Are any routes configured?  The facade falls back to its default interface
    --  when this is False, so a single-interface board that sets up no routes keeps
@@ -50,8 +49,7 @@ package Net_Routes with SPARK_Mode => On is
    --  Choose the interface for Dest: longest-prefix match among routes whose
    --  interface is up, then lowest metric.  Found is False if none qualify (no
    --  matching route, or every matching interface is down).
-   procedure Resolve (Dest  : Net_Devices.IPv4_Address;
-                     Iface : out Interface_Id;
-                     Found : out Boolean);
+   procedure Resolve
+     (Dest : Net_Devices.IPv4_Address; Iface : out Interface_Id; Found : out Boolean);
 
 end Net_Routes;

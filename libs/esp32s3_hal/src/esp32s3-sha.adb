@@ -1,6 +1,8 @@
-with Interfaces;                 use Interfaces;
-with ESP32S3_Registers;          use ESP32S3_Registers;
-with ESP32S3_Registers.SHA;      use ESP32S3_Registers.SHA;
+with Ada.Real_Time;
+with Interfaces;            use Interfaces;
+with ESP32S3.Endian;        use ESP32S3.Endian;
+with ESP32S3_Registers;     use ESP32S3_Registers;
+with ESP32S3_Registers.SHA; use ESP32S3_Registers.SHA;
 with ESP32S3_Registers.SYSTEM;
 
 package body ESP32S3.SHA is
@@ -18,18 +20,16 @@ package body ESP32S3.SHA is
    --------------------------------------------------------------------------
 
    protected Engine is
-      procedure Hash (Data  : Byte_Array;
-                      Mode  : UInt32;
-                      Words : out Word_Buffer);
+      procedure Hash
+        (Data : Byte_Array; Mode : UInt32; Words : out Word_Buffer);
    private
       Inited : Boolean := False;
    end Engine;
 
    protected body Engine is
 
-      procedure Hash (Data  : Byte_Array;
-                      Mode  : UInt32;
-                      Words : out Word_Buffer)
+      procedure Hash
+        (Data : Byte_Array; Mode : UInt32; Words : out Word_Buffer)
       is
          use ESP32S3_Registers.SYSTEM;
          Msg     : constant Natural := Data'Length;
@@ -48,8 +48,9 @@ package body ESP32S3.SHA is
                return 16#80#;
             elsif I >= Padded - 8 then
                --  big-endian 64-bit bit length in the last 8 bytes
-               return Unsigned_8
-                 (Shift_Right (Bit_Len, 8 * (Padded - 1 - I)) and 16#FF#);
+               return
+                 Unsigned_8
+                   (Shift_Right (Bit_Len, 8 * (Padded - 1 - I)) and 16#FF#);
             else
                return 0;
             end if;
@@ -57,8 +58,8 @@ package body ESP32S3.SHA is
       begin
          if not Inited then
             SYSTEM_Periph.PERIP_CLK_EN1.CRYPTO_SHA_CLK_EN := True;
-            SYSTEM_Periph.PERIP_RST_EN1.CRYPTO_SHA_RST    := True;
-            SYSTEM_Periph.PERIP_RST_EN1.CRYPTO_SHA_RST    := False;
+            SYSTEM_Periph.PERIP_RST_EN1.CRYPTO_SHA_RST := True;
+            SYSTEM_Periph.PERIP_RST_EN1.CRYPTO_SHA_RST := False;
             Inited := True;
          end if;
 
@@ -68,16 +69,18 @@ package body ESP32S3.SHA is
             --  Load the 64-byte block as 16 words.
             for W in 0 .. 15 loop
                declare
-                  K : constant Natural := B * 64 + W * 4;
+                  Byte_Offset : constant Natural := B * 64 + W * 4;
                begin
                   --  Words are written as the little-endian packing of the byte
                   --  stream (matches esp-idf's direct word copy on this
                   --  little-endian core).
                   SHA_Periph.M_MEM (W) :=
-                    UInt32 (Padded_Byte (K)) or
-                    Shift_Left (UInt32 (Padded_Byte (K + 1)),  8) or
-                    Shift_Left (UInt32 (Padded_Byte (K + 2)), 16) or
-                    Shift_Left (UInt32 (Padded_Byte (K + 3)), 24);
+                    UInt32
+                      (Join_LE
+                         (Padded_Byte (Byte_Offset),
+                          Padded_Byte (Byte_Offset + 1),
+                          Padded_Byte (Byte_Offset + 2),
+                          Padded_Byte (Byte_Offset + 3)));
                end;
             end loop;
 
@@ -86,9 +89,17 @@ package body ESP32S3.SHA is
             else
                SHA_Periph.CONTINUE := (CONTINUE => 1, others => <>);
             end if;
-            while SHA_Periph.BUSY.STATE loop
-               null;
-            end loop;
+            --  A block hash completes in microseconds; bound the poll so a
+            --  wedged core can't hang here forever.
+            declare
+               use type Ada.Real_Time.Time;
+               Deadline : constant Ada.Real_Time.Time :=
+                 Ada.Real_Time.Clock + Ada.Real_Time.Milliseconds (100);
+            begin
+               while SHA_Periph.BUSY.STATE loop
+                  exit when Ada.Real_Time.Clock >= Deadline;
+               end loop;
+            end;
          end loop;
 
          --  Read all 8 result words; callers use the prefix they need.
@@ -104,13 +115,15 @@ package body ESP32S3.SHA is
    begin
       for I in 0 .. Into'Length / 4 - 1 loop
          declare
-            H : constant UInt32 := Words (I);
-            B : constant Natural := Into'First + I * 4;
+            Word_Value : constant UInt32 := Words (I);
+            Byte_Index : constant Natural := Into'First + I * 4;
          begin
-            Into (B)     := Unsigned_8 (H and 16#FF#);
-            Into (B + 1) := Unsigned_8 (Shift_Right (H, 8)  and 16#FF#);
-            Into (B + 2) := Unsigned_8 (Shift_Right (H, 16) and 16#FF#);
-            Into (B + 3) := Unsigned_8 (Shift_Right (H, 24) and 16#FF#);
+            Split_LE
+              (Unsigned_32 (Word_Value),
+               Into (Byte_Index),
+               Into (Byte_Index + 1),
+               Into (Byte_Index + 2),
+               Into (Byte_Index + 3));
          end;
       end loop;
    end Unpack;
@@ -120,12 +133,12 @@ package body ESP32S3.SHA is
    ------------
 
    function Hash_1 (Data : Byte_Array) return SHA1_Digest is
-      W : Word_Buffer;
-      D : SHA1_Digest;
+      Words  : Word_Buffer;
+      Digest : SHA1_Digest;
    begin
-      Engine.Hash (Data, SHA_1_Mode, W);
-      Unpack (W, D);
-      return D;
+      Engine.Hash (Data, SHA_1_Mode, Words);
+      Unpack (Words, Digest);
+      return Digest;
    end Hash_1;
 
    --------------
@@ -133,12 +146,12 @@ package body ESP32S3.SHA is
    --------------
 
    function Hash_224 (Data : Byte_Array) return SHA224_Digest is
-      W : Word_Buffer;
-      D : SHA224_Digest;
+      Words  : Word_Buffer;
+      Digest : SHA224_Digest;
    begin
-      Engine.Hash (Data, SHA_224_Mode, W);
-      Unpack (W, D);
-      return D;
+      Engine.Hash (Data, SHA_224_Mode, Words);
+      Unpack (Words, Digest);
+      return Digest;
    end Hash_224;
 
    --------------
@@ -146,12 +159,12 @@ package body ESP32S3.SHA is
    --------------
 
    function Hash_256 (Data : Byte_Array) return SHA256_Digest is
-      W : Word_Buffer;
-      D : SHA256_Digest;
+      Words  : Word_Buffer;
+      Digest : SHA256_Digest;
    begin
-      Engine.Hash (Data, SHA_256_Mode, W);
-      Unpack (W, D);
-      return D;
+      Engine.Hash (Data, SHA_256_Mode, Words);
+      Unpack (Words, Digest);
+      return Digest;
    end Hash_256;
 
 end ESP32S3.SHA;

@@ -1,6 +1,11 @@
+with Ada.Real_Time;
+with Ada.IO_Exceptions;
+with ESP32S3.GDMA;
+
 package body ESP32S3.W25Q is
 
    package SPI renames ESP32S3.SPI;
+   subtype DMA_Buffer is ESP32S3.GDMA.DMA_Buffer;
 
    --  Winbond command opcodes.  We put the chip in 4-byte ADDRESS MODE (0xB7)
    --  at Initialize and then use the STANDARD opcodes, which then consume four
@@ -26,6 +31,27 @@ package body ESP32S3.W25Q is
    --  Largest single transfer we build: opcode + 4 address bytes + a full page.
    Header_Len : constant := 5;
 
+   --  Dummy MOSI source for the read data phase.  GDMA can only reach internal
+   --  SRAM, so this lives in package .bss rather than as a stack/.rodata constant
+   --  (a constant aggregate may be placed in XIP flash, which DMA cannot read).
+   --  Reads are serialised by the per-host SPI lock, so one shared source is safe.
+   Zero_Src : DMA_Buffer (0 .. 255) := (others => 0);
+
+   --  DMA bounce buffers, also in .bss (internal SRAM).  GDMA cannot reach the
+   --  caller-supplied Tx/Rx buffers when they live in PSRAM -- e.g. a task whose
+   --  stack is in external RAM, or an ext4 cache block on the PSRAM heap -- and
+   --  SPI.Transfer DMAs them directly (its GDMA precondition then fails).  Every
+   --  transfer here is small (<= Header_Len + Page_Size) and serialised by the
+   --  per-host SPI lock, so one shared scratch pair is safe.  Copies caller Tx in
+   --  and Rx out around the DMA.
+   --  Rounded UP to a whole cache line (DMA_Buffer / the DMA size precondition
+   --  require the FOOTPRINT be a 32-byte multiple; the transfer Length may be less).
+   Scratch_Len : constant :=
+     ((Header_Len + Page_Size + ESP32S3.GDMA.DMA_Alignment - 1)
+      / ESP32S3.GDMA.DMA_Alignment) * ESP32S3.GDMA.DMA_Alignment;
+   Scratch_Tx : DMA_Buffer (0 .. Scratch_Len - 1);
+   Scratch_Rx : DMA_Buffer (0 .. Scratch_Len - 1);
+
    ----------------------------------------------------------------------------
    --  Low-level command helpers (all run while the host is already Acquired)
    ----------------------------------------------------------------------------
@@ -36,17 +62,21 @@ package body ESP32S3.W25Q is
    begin
       Buf (Buf'First + 1) := Unsigned_8 (Shift_Right (Addr, 24) and 16#FF#);
       Buf (Buf'First + 2) := Unsigned_8 (Shift_Right (Addr, 16) and 16#FF#);
-      Buf (Buf'First + 3) := Unsigned_8 (Shift_Right (Addr,  8) and 16#FF#);
+      Buf (Buf'First + 3) := Unsigned_8 (Shift_Right (Addr, 8) and 16#FF#);
       Buf (Buf'First + 4) := Unsigned_8 (Addr and 16#FF#);
    end Put_Address;
 
-   --  One full-duplex command: assert CS, shift Len bytes, deassert CS.
-   procedure Command (S : in out SPI.Session; Tx, Rx : System.Address;
-                      Len : Natural) is
+   --  One full-duplex command: assert CS, shift Len bytes, deassert CS.  Bounces
+   --  the caller's Tx/Rx through internal-SRAM scratch (see Scratch_Tx above).
+   procedure Command (S : in out SPI.Session; Tx, Rx : System.Address; Len : Natural) is
+      Caller_Tx : Byte_Array (0 .. Len - 1) with Import, Address => Tx;
+      Caller_Rx : Byte_Array (0 .. Len - 1) with Import, Address => Rx;
    begin
+      Scratch_Tx (0 .. Len - 1) := DMA_Buffer (Caller_Tx);
       SPI.Select_Device (S, On => True);
-      SPI.Transfer (S, Tx, Rx, Len);
+      SPI.Transfer (S, Scratch_Tx, Scratch_Rx, Len);   --  whole (line-multiple) bufs + Len
       SPI.Select_Device (S, On => False);
+      Caller_Rx (0 .. Len - 1) := Byte_Array (Scratch_Rx (0 .. Len - 1));
    end Command;
 
    --  Latch the write-enable bit before an erase/program (its own CS pulse).
@@ -58,9 +88,7 @@ package body ESP32S3.W25Q is
    end Write_Enable;
 
    --  Read a one-byte status register (opcode then one clocked-in status byte).
-   function Read_Register (S : in out SPI.Session; Opcode : Unsigned_8)
-      return Unsigned_8
-   is
+   function Read_Register (S : in out SPI.Session; Opcode : Unsigned_8) return Unsigned_8 is
       Cmd : aliased Byte_Array := (Opcode, 16#00#);
       Rsp : aliased Byte_Array (0 .. 1);
    begin
@@ -68,20 +96,42 @@ package body ESP32S3.W25Q is
       return Rsp (1);                 --  Rsp(1): the byte clocked in after the opcode
    end Read_Register;
 
-   --  Poll status register 1 until BUSY clears (erase/program complete).
-   procedure Wait_Until_Ready (S : in out SPI.Session) is
+   --  Poll status register 1 until BUSY clears (erase/program complete).  Bound
+   --  it with a wall-clock deadline rather than an unbounded spin: a wedged part
+   --  (or a floating MISO) would otherwise hang the core forever.  The longest
+   --  legitimate wait here is a 4 KB sector erase (<=400 ms on the W25Q256FV);
+   --  a page program is <=3 ms.  1 s covers the worst case with margin.  A
+   --  wall-clock bound (not an iteration count) stays correct regardless of CPU
+   --  speed / optimisation -- the same rationale as the SDMMC driver.
+   Ready_Span : constant Ada.Real_Time.Time_Span := Ada.Real_Time.Milliseconds (1000);
+
+   --  True if the flash reported not-busy before the deadline; False on timeout.
+   --  Callers MUST act on False -- a program/erase that never cleared BUSY did
+   --  not persist, and treating it as done silently drops the write.
+   function Wait_Until_Ready (S : in out SPI.Session) return Boolean is
+      use type Ada.Real_Time.Time;
+      Deadline : constant Ada.Real_Time.Time := Ada.Real_Time.Clock + Ready_Span;
    begin
       while (Read_Register (S, Cmd_Read_Status1) and Status_Busy) /= 0 loop
-         null;
+         if Ada.Real_Time.Clock >= Deadline then
+            return False;
+         end if;
       end loop;
+      return True;
    end Wait_Until_Ready;
 
    --  Acquire the host for this flash, with its chip select (built-in CS_Pin or
    --  a custom callback).
    procedure Acquire (S : in out SPI.Session; Dev : Flash) is
    begin
-      SPI.Acquire (S, Dev.Host, Mode => 0, Clock_Hz => Dev.Clock_Hz,
-                   CS_Pin => Dev.CS_Pin, Select_CB => Dev.CS_CB, Ctx => Dev.Ctx);
+      SPI.Acquire
+        (S,
+         Dev.Host,
+         Mode      => 0,
+         Clock_Hz  => Dev.Clock_Hz,
+         CS_Pin    => Dev.CS_Pin,
+         Select_CB => Dev.CS_CB,
+         Ctx       => Dev.Ctx);
    end Acquire;
 
    ----------------------------------------------------------------------------
@@ -108,9 +158,7 @@ package body ESP32S3.W25Q is
       Command (S, Cmd'Address, Rsp'Address, 4);
       SPI.Release (S);
       --  Rsp(0) is shifted in while the opcode goes out; the ID follows.
-      ID := (Manufacturer => Rsp (1),
-             Memory_Type  => Rsp (2),
-             Capacity     => Rsp (3));
+      ID := (Manufacturer => Rsp (1), Memory_Type => Rsp (2), Capacity => Rsp (3));
    end Read_Identification;
 
    function Capacity_Bytes (ID : JEDEC_ID) return Address is
@@ -129,8 +177,6 @@ package body ESP32S3.W25Q is
    procedure Read (Dev : Flash; Addr : Address; Data : out Byte_Array) is
       S      : SPI.Session;
       Header : aliased Byte_Array (0 .. Header_Len - 1);
-      Junk   : aliased Byte_Array (0 .. Header_Len - 1);
-      Zeros  : constant Byte_Array (0 .. 255) := (others => 0);
       Pos    : Natural := Data'First;
       Chunk  : Natural;
    begin
@@ -142,10 +188,15 @@ package body ESP32S3.W25Q is
       --  Opcode + address, then keep CS asserted and stream the data out in
       --  chunks -- the chip auto-increments, so successive transfers continue
       --  reading sequential bytes.
-      SPI.Transfer (S, Header'Address, Junk'Address, Header_Len);
+      --  Bounce through internal SRAM (Data may be a PSRAM ext4 cache block that
+      --  DMA cannot reach): send the header from Scratch_Tx, and read each chunk
+      --  into Scratch_Rx before copying it out to the caller's Data.
+      Scratch_Tx (0 .. Header_Len - 1) := DMA_Buffer (Header);
+      SPI.Transfer (S, Scratch_Tx, Scratch_Rx, Header_Len);
       while Pos <= Data'Last loop
-         Chunk := Natural'Min (Zeros'Length, Data'Last - Pos + 1);
-         SPI.Transfer (S, Zeros'Address, Data (Pos)'Address, Chunk);
+         Chunk := Natural'Min (Zero_Src'Length, Data'Last - Pos + 1);
+         SPI.Transfer (S, Zero_Src, Scratch_Rx, Chunk);
+         Data (Pos .. Pos + Chunk - 1) := Byte_Array (Scratch_Rx (0 .. Chunk - 1));
          Pos := Pos + Chunk;
       end loop;
       SPI.Select_Device (S, On => False);
@@ -163,8 +214,14 @@ package body ESP32S3.W25Q is
       Acquire (S, Dev);
       Write_Enable (S);
       Command (S, Cmd'Address, Rsp'Address, Header_Len);
-      Wait_Until_Ready (S);
-      SPI.Release (S);
+      declare
+         Ok : constant Boolean := Wait_Until_Ready (S);
+      begin
+         SPI.Release (S);
+         if not Ok then
+            raise Ada.IO_Exceptions.Device_Error with "W25Q erase timed out (BUSY)";
+         end if;
+      end;
    end Erase_Sector;
 
    procedure Program_Page (Dev : Flash; Addr : Address; Data : Byte_Array) is
@@ -181,8 +238,14 @@ package body ESP32S3.W25Q is
       Acquire (S, Dev);
       Write_Enable (S);
       Command (S, Buf'Address, Rsp'Address, Header_Len + Len);
-      Wait_Until_Ready (S);
-      SPI.Release (S);
+      declare
+         Ok : constant Boolean := Wait_Until_Ready (S);
+      begin
+         SPI.Release (S);
+         if not Ok then
+            raise Ada.IO_Exceptions.Device_Error with "W25Q program timed out (BUSY)";
+         end if;
+      end;
    end Program_Page;
 
 end ESP32S3.W25Q;

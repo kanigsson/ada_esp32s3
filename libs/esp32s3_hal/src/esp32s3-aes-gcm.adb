@@ -1,53 +1,51 @@
-package body ESP32S3.AES.GCM with SPARK_Mode => On is
+package body ESP32S3.AES.GCM is
 
    use type Interfaces.Unsigned_8;
    use type Interfaces.Unsigned_64;
 
    subtype Blk is ESP32S3.AES.Block;            --  16-byte block
 
-   --  The single-block cipher is the AES accelerator (silicon): out of Tier-A's
-   --  proof scope, so this wrapper -- and everything below that drives it (Inc32,
-   --  CTR, Setup, Encrypt, Decrypt) -- is SPARK_Mode (Off).  Only the GHASH
-   --  authenticator (GF_Mul / GHASH_*) is proved.
-   function AES_E (Key : Key_Bytes; B : Blk) return Blk is
-      pragma SPARK_Mode (Off);
-   begin
-      return ESP32S3.AES.Encrypt_ECB (Key, B);
-   end AES_E;
+   function AES_E (Key : Key_Bytes; B : Blk) return Blk
+   is (ESP32S3.AES.Encrypt_ECB (Key, B));
 
    ---------------------------------------------------------------------------
    --  GHASH: multiplication in GF(2^128), reduction poly x^128+x^7+x^2+x+1
    --  (NIST SP 800-38D, the bit-by-bit "shift-right" algorithm).
    ---------------------------------------------------------------------------
 
-   function GF_Mul (X, H : Blk) return Blk is
-      Z   : Blk := (others => 0);
-      V   : Blk := H;
-      Lsb : U8;
+   function GF_Mul (X, H : Blk) return Blk with SPARK_Mode => On is
+      Z   : Blk := (others => 0);   --  spec Z: the running GF(2^128) product
+      V   : Blk := H;               --  spec V: H shifted right one bit per step
+      Lsb : U8;                     --  bit shifted out of V this step
    begin
       for I in 0 .. 127 loop
-         --  bit i of X, most-significant bit first
-         if (X (I / 8) and Interfaces.Shift_Right (U8'(16#80#), I mod 8)) /= 0 then
+         --  Branchless: derive a 0x00/0xFF mask from bit i of X (MSB first) and
+         --  conditionally XOR via the mask, rather than an `if bit then ...`.  The
+         --  bits here come from the secret hash subkey H, so a data-dependent
+         --  branch (or a conditional reduction below) leaks it through timing.
+         declare
+            B1   : constant U8 :=
+              Interfaces.Shift_Right (X (I / 8), 7 - (I mod 8)) and 1;
+            Mask : constant U8 := U8'(0) - B1;         --  0 -> 0x00, 1 -> 0xFF
+         begin
             for J in Blk'Range loop
-               Z (J) := Z (J) xor V (J);
+               Z (J) := Z (J) xor (V (J) and Mask);
             end loop;
-         end if;
+         end;
          --  V := V >> 1 (across the 16 bytes, big-endian), then reduce if a 1 fell out
          Lsb := V (15) and 1;
          for J in reverse 1 .. 15 loop
-            V (J) := Interfaces.Shift_Right (V (J), 1)
-                     or Interfaces.Shift_Left (V (J - 1) and 1, 7);
+            V (J) :=
+              Interfaces.Shift_Right (V (J), 1) or Interfaces.Shift_Left (V (J - 1) and 1, 7);
          end loop;
          V (0) := Interfaces.Shift_Right (V (0), 1);
-         if Lsb = 1 then
-            V (0) := V (0) xor 16#E1#;
-         end if;
+         V (0) := V (0) xor (16#E1# and (U8'(0) - Lsb));   --  reduce iff a 1 fell out
       end loop;
       return Z;
    end GF_Mul;
 
    --  Y := (Y xor B) * H
-   procedure GHASH_Block (Y : in out Blk; B : Blk; H : Blk) is
+   procedure GHASH_Block (Y : in out Blk; B : Blk; H : Blk) with SPARK_Mode => On is
    begin
       for J in Blk'Range loop
          Y (J) := Y (J) xor B (J);
@@ -56,10 +54,8 @@ package body ESP32S3.AES.GCM with SPARK_Mode => On is
    end GHASH_Block;
 
    --  Fold Data into Y in 16-byte blocks, zero-padding any final partial block.
-   --  The headroom bound (Data ends well below Natural'Last) lets the block cursor
-   --  Off + 16 advance without overflow; real AEAD payloads are a few KiB.
    procedure GHASH_Bytes (Y : in out Blk; Data : Byte_Array; H : Blk)
-     with Pre => Data'Last < Natural'Last - 16
+     with SPARK_Mode => On, Pre => Data'Length <= 2 ** 24
    is
       Off : Natural := 0;
       B   : Blk;
@@ -75,13 +71,15 @@ package body ESP32S3.AES.GCM with SPARK_Mode => On is
    end GHASH_Bytes;
 
    --  The trailing length block: bit-lengths of AAD and ciphertext, 64-bit BE each.
-   procedure GHASH_Lengths (Y : in out Blk; AAD_Len, C_Len : Natural; H : Blk) is
+   procedure GHASH_Lengths (Y : in out Blk; AAD_Len, C_Len : Natural; H : Blk)
+     with SPARK_Mode => On
+   is
       L      : Blk := (others => 0);
       A_Bits : constant Interfaces.Unsigned_64 := Interfaces.Unsigned_64 (AAD_Len) * 8;
-      C_Bits : constant Interfaces.Unsigned_64 := Interfaces.Unsigned_64 (C_Len)   * 8;
+      C_Bits : constant Interfaces.Unsigned_64 := Interfaces.Unsigned_64 (C_Len) * 8;
    begin
       for J in 0 .. 7 loop
-         L (7 - J)  := U8 (Interfaces.Shift_Right (A_Bits, 8 * J) and 16#FF#);
+         L (7 - J) := U8 (Interfaces.Shift_Right (A_Bits, 8 * J) and 16#FF#);
          L (15 - J) := U8 (Interfaces.Shift_Right (C_Bits, 8 * J) and 16#FF#);
       end loop;
       GHASH_Block (Y, L, H);
@@ -92,8 +90,7 @@ package body ESP32S3.AES.GCM with SPARK_Mode => On is
    ---------------------------------------------------------------------------
 
    --  Increment the low 32 bits (bytes 12..15, big-endian) of a counter block.
-   procedure Inc32 (CB : in out Blk) is
-      pragma SPARK_Mode (Off);                  --  counter-mode glue (out of scope)
+   procedure Inc32 (CB : in out Blk) with SPARK_Mode => On is
    begin
       for J in reverse 12 .. 15 loop
          CB (J) := CB (J) + 1;
@@ -103,9 +100,8 @@ package body ESP32S3.AES.GCM with SPARK_Mode => On is
 
    --  Cipher := Plain xor AES-CTR keystream starting at inc32 (J0).
    procedure CTR (Key : Key_Bytes; J0 : Blk; Src : Byte_Array; Dst : out Byte_Array) is
-      pragma SPARK_Mode (Off);                  --  drives the AES block (silicon)
-      CB  : Blk := J0;
-      KS  : Blk;
+      CB  : Blk := J0;   --  spec CB: the running counter block
+      KS  : Blk;         --  spec KS: the AES keystream block for CB
       Off : Natural := 0;
    begin
       while Off < Src'Length loop
@@ -120,9 +116,8 @@ package body ESP32S3.AES.GCM with SPARK_Mode => On is
 
    --  Build the GCM hash subkey H and pre-counter J0 (96-bit IV => IV||0^31||1).
    procedure Setup (Key : Key_Bytes; IV : Nonce; H, J0, E_J0 : out Blk) is
-      pragma SPARK_Mode (Off);                  --  drives the AES block (silicon)
    begin
-      H  := AES_E (Key, Blk'(others => 0));
+      H := AES_E (Key, Blk'(others => 0));
       J0 := (others => 0);
       for J in 0 .. 11 loop
          J0 (J) := IV (IV'First + J);
@@ -135,46 +130,47 @@ package body ESP32S3.AES.GCM with SPARK_Mode => On is
    --  Public AEAD
    ---------------------------------------------------------------------------
 
-   procedure Encrypt (Key    : Key_Bytes;
-                      IV     : Nonce;
-                      AAD    : Byte_Array;
-                      Plain  : Byte_Array;
-                      Cipher : out Byte_Array;
-                      Tag    : out Auth_Tag)
+   procedure Encrypt
+     (Key    : Key_Bytes;
+      IV     : Nonce;
+      AAD    : Byte_Array;
+      Plain  : Byte_Array;
+      Cipher : out Byte_Array;
+      Tag    : out Auth_Tag)
    is
-      pragma SPARK_Mode (Off);                  --  AEAD glue over the AES block
       H, J0, E_J0 : Blk;
-      Y : Blk := (others => 0);
+      Y           : Blk := (others => 0);
    begin
       Setup (Key, IV, H, J0, E_J0);
       CTR (Key, J0, Plain, Cipher);
-      GHASH_Bytes   (Y, AAD, H);
-      GHASH_Bytes   (Y, Cipher, H);
+      GHASH_Bytes (Y, AAD, H);
+      GHASH_Bytes (Y, Cipher, H);
       GHASH_Lengths (Y, AAD'Length, Plain'Length, H);
       for J in Blk'Range loop
          Tag (Tag'First + J) := Y (J) xor E_J0 (J);
       end loop;
    end Encrypt;
 
-   procedure Decrypt (Key    : Key_Bytes;
-                      IV     : Nonce;
-                      AAD    : Byte_Array;
-                      Cipher : Byte_Array;
-                      Tag    : Auth_Tag;
-                      Plain  : out Byte_Array;
-                      Ok     : out Boolean)
+   procedure Decrypt
+     (Key    : Key_Bytes;
+      IV     : Nonce;
+      AAD    : Byte_Array;
+      Cipher : Byte_Array;
+      Tag    : Auth_Tag;
+      Plain  : out Byte_Array;
+      Ok     : out Boolean)
    is
-      pragma SPARK_Mode (Off);                  --  AEAD glue over the AES block
       H, J0, E_J0 : Blk;
-      Y    : Blk := (others => 0);
-      Diff : U8  := 0;
+      Y           : Blk := (others => 0);
+      Diff        : U8 := 0;
    begin
       Plain := (others => 0);
       Setup (Key, IV, H, J0, E_J0);
-      GHASH_Bytes   (Y, AAD, H);
-      GHASH_Bytes   (Y, Cipher, H);
+      GHASH_Bytes (Y, AAD, H);
+      GHASH_Bytes (Y, Cipher, H);
       GHASH_Lengths (Y, AAD'Length, Cipher'Length, H);
-      for J in Blk'Range loop                         --  constant-time tag compare
+      for J in Blk'Range loop
+         --  constant-time tag compare
          Diff := Diff or ((Y (J) xor E_J0 (J)) xor Tag (Tag'First + J));
       end loop;
       Ok := Diff = 0;

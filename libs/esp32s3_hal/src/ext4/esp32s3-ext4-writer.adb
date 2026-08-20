@@ -5,6 +5,7 @@ with ESP32S3.Ext4.Inode;
 with ESP32S3.Ext4.Dir;
 with ESP32S3.Ext4.Path;
 with ESP32S3.Ext4.Block_Cache;
+with ESP32S3.Ext4.Block_Map;
 
 package body ESP32S3.Ext4.Writer is
 
@@ -28,29 +29,37 @@ package body ESP32S3.Ext4.Writer is
    -- Create_File --
    -----------------
 
-   function Create_File (V : in out Volume.Context; Dir_Path, Name : String)
-      return Inode_Number
-   is
+   function Create_File (V : in out Volume.Context; Dir_Path, Name : String) return Inode_Number is
+      Dir_N : Inode_Number;
       Dir_I : Inode.Info;
       Child : Inode_Number;
       CI    : Inode.Info;
    begin
       Guard (V);
-      Inode.Read (V, Path.Resolve (V, Dir_Path), Dir_I);
+      Dir_N := Path.Resolve (V, Dir_Path);
+      Inode.Read (V, Dir_N, Dir_I);
       if not Inode.Is_Dir (Dir_I) then
          raise Use_Error with "parent is not a directory";
       end if;
+      --  Reject a duplicate name BEFORE allocating the inode -- otherwise the
+      --  Add_Entry guard fires after Alloc_Inode and leaks an orphan inode.
+      if Dir.Lookup (V, Dir_I, Name) /= 0 then
+         raise Use_Error with "already exists: " & Name;
+      end if;
 
       Child := Bitmap.Alloc_Inode (V, As_Dir => False);
-      CI := (Mode       => 16#8180#,        --  S_IFREG | 0644
-             Size       => 0,
-             Flags      => 0,               --  indirect-mapped (no EXTENTS_FL)
-             Links      => 1,
-             Blocks_512 => 0,
-             I_Block    => [others => 0]);
+      CI :=
+        (Mode       => 16#8180#,
+         --  S_IFREG | 0644
+         Size       => 0,
+         Flags      => 0,
+         --  indirect-mapped (no EXTENTS_FL)
+         Links      => 1,
+         Blocks_512 => 0,
+         I_Block    => [others => 0]);
       Inode.Write (V, Child, CI, Fresh => True);
 
-      Dir.Add_Entry (V, Dir_I, Name, Child, Dir.FT_Reg);
+      Dir.Add_Entry (V, Dir_N, Dir_I, Name, Child, Dir.FT_Reg);
       return Child;
    end Create_File;
 
@@ -58,9 +67,7 @@ package body ESP32S3.Ext4.Writer is
    -- Write_Small --
    -----------------
 
-   procedure Write_Small (V : in out Volume.Context; N : Inode_Number;
-                          Data : Byte_Array)
-   is
+   procedure Write_Small (V : in out Volume.Context; N : Inode_Number; Data : Byte_Array) is
       BS    : constant Natural := V.SB.Block_Size;
       PPB   : constant Natural := BS / 4;                  --  pointers per block
       N_Blk : constant Natural := (Data'Length + BS - 1) / BS;
@@ -76,6 +83,14 @@ package body ESP32S3.Ext4.Writer is
          raise Use_Error with "file too large (single-indirect maximum)";
       end if;
 
+      --  Free any existing content first.  Write_File assigns all-new blocks and
+      --  overwrites only slots 0 .. N_Blk-1; without this it would leak every old
+      --  block and leave stale pointers in the higher slots (and the indirect
+      --  pointer), which a later Append could adopt -- exposing freed blocks'
+      --  previous contents as live file data.  Truncate to 0 frees the blocks and
+      --  zeroes every I_Block slot, so the subsequent write starts from empty.
+      Truncate (V, N, 0);
+
       Inode.Read (V, N, I);
       for B in 0 .. N_Blk - 1 loop
          declare
@@ -90,8 +105,9 @@ package body ESP32S3.Ext4.Writer is
             if B < 12 then
                Put_U32 (I.I_Block, B * 4, U32 (Phys));
             else
-               if Ind = 0 then                             --  first indirect ref
-                  Ind  := Bitmap.Alloc_Block (V);
+               if Ind = 0 then
+                  --  first indirect ref
+                  Ind := Bitmap.Alloc_Block (V);
                   Meta := Meta + 1;
                   Buf.all := [others => 0];
                   ESP32S3.Ext4.Block_Cache.Write (V.Cache, Ind, Buf.all);
@@ -103,7 +119,7 @@ package body ESP32S3.Ext4.Writer is
          end;
       end loop;
 
-      I.Size       := U64 (Data'Length);
+      I.Size := U64 (Data'Length);
       I.Blocks_512 := U64 (N_Blk + Meta) * U64 (BS / 512);
       Inode.Write (V, N, I, Fresh => False);
       Free (Buf);
@@ -122,10 +138,9 @@ package body ESP32S3.Ext4.Writer is
 
    --  Read the data-block pointer at slot Slot of indirect block Ind, allocating
    --  the data block (Fresh => True) when the slot is empty.
-   function Slot_Block (V     : in out Volume.Context;
-                        Ind   : Block_Number;
-                        Slot  : Natural;
-                        Fresh : out Boolean) return Block_Number
+   function Slot_Block
+     (V : in out Volume.Context; Ind : Block_Number; Slot : Natural; Fresh : out Boolean)
+      return Block_Number
    is
       Ptr  : Byte_Array (0 .. 3);
       Phys : Block_Number;
@@ -148,10 +163,9 @@ package body ESP32S3.Ext4.Writer is
    --  single + double indirect (up to 12 + PPB + PPB**2 blocks); triple indirect
    --  is not supported -- the same reach as the free/truncate path, so nothing
    --  un-freeable is ever created.
-   function Map_Or_Alloc (V       : in out Volume.Context;
-                          I       : in out Inode.Info;
-                          L_Block : Natural;
-                          Fresh   : out Boolean) return Block_Number
+   function Map_Or_Alloc
+     (V : in out Volume.Context; I : in out Inode.Info; L_Block : Natural; Fresh : out Boolean)
+      return Block_Number
    is
       PPB : constant Natural := V.SB.Block_Size / 4;
 
@@ -169,9 +183,7 @@ package body ESP32S3.Ext4.Writer is
       end Inode_Indirect;
 
       --  As Inode_Indirect but for slot Slot inside another indirect block.
-      function Child_Indirect (Parent : Block_Number; Slot : Natural)
-         return Block_Number
-      is
+      function Child_Indirect (Parent : Block_Number; Slot : Natural) return Block_Number is
          Ptr : Byte_Array (0 .. 3);
          B   : Block_Number;
       begin
@@ -198,10 +210,12 @@ package body ESP32S3.Ext4.Writer is
          end if;
          return Phys;
 
-      elsif L_Block < 12 + PPB then                       --  single indirect
+      elsif L_Block < 12 + PPB then
+         --  single indirect
          return Slot_Block (V, Inode_Indirect (48), L_Block - 12, Fresh);
 
-      elsif L_Block < 12 + PPB + PPB * PPB then            --  double indirect
+      elsif L_Block < 12 + PPB + PPB * PPB then
+         --  double indirect
          declare
             Rel : constant Natural := L_Block - 12 - PPB;
             Dbl : constant Block_Number := Inode_Indirect (52);
@@ -215,9 +229,7 @@ package body ESP32S3.Ext4.Writer is
       end if;
    end Map_Or_Alloc;
 
-   procedure Append (V : in out Volume.Context; N : Inode_Number;
-                     Data : Byte_Array)
-   is
+   procedure Append (V : in out Volume.Context; N : Inode_Number; Data : Byte_Array) is
       BS  : constant Natural := V.SB.Block_Size;
       PPB : constant Natural := BS / 4;
       I   : Inode.Info;
@@ -255,9 +267,7 @@ package body ESP32S3.Ext4.Writer is
       Pos := I.Size;
 
       --  Reject an over-large final size up front, before allocating anything.
-      if Natural ((Pos + U64 (Data'Length) + U64 (BS) - 1) / U64 (BS))
-           > 12 + PPB + PPB * PPB
-      then
+      if Natural ((Pos + U64 (Data'Length) + U64 (BS) - 1) / U64 (BS)) > 12 + PPB + PPB * PPB then
          Free (Buf);
          raise Use_Error with "file too large (double-indirect maximum)";
       end if;
@@ -271,8 +281,7 @@ package body ESP32S3.Ext4.Writer is
                Off     : constant Natural := Natural (Pos mod U64 (BS));
                Chunk   : constant Natural := Natural'Min (BS - Off, Left);
                Fresh   : Boolean;
-               Phys    : constant Block_Number :=
-                           Map_Or_Alloc (V, I, L_Block, Fresh);
+               Phys    : constant Block_Number := Map_Or_Alloc (V, I, L_Block, Fresh);
             begin
                if Off = 0 and then Chunk = BS then
                   Buf.all := Data (Src .. Src + BS - 1);
@@ -291,15 +300,16 @@ package body ESP32S3.Ext4.Writer is
             end;
          end loop;
       exception
-         when others =>          --  e.g. No_Space: commit what was written
-            I.Size       := Pos;
+         when others =>
+            --  e.g. No_Space: commit what was written
+            I.Size := Pos;
             I.Blocks_512 := I_Blocks (Pos);
             Inode.Write (V, N, I, Fresh => False);
             Free (Buf);
             raise;
       end;
 
-      I.Size       := Pos;
+      I.Size := Pos;
       I.Blocks_512 := I_Blocks (Pos);
       Inode.Write (V, N, I, Fresh => False);
       Free (Buf);
@@ -325,36 +335,45 @@ package body ESP32S3.Ext4.Writer is
          Free (Buf);
          raise Use_Error with "parent is not a directory";
       end if;
+      --  Reject a duplicate name BEFORE allocating the inode/block, so a failed
+      --  mkdir leaves nothing behind (no orphan inode for e2fsck to flag).
+      if Dir.Lookup (V, Parent_I, Name) /= 0 then
+         Free (Buf);
+         raise Use_Error with "already exists: " & Name;
+      end if;
 
       New_N := Bitmap.Alloc_Inode (V, As_Dir => True);
-      Blk   := Bitmap.Alloc_Block (V);
+      Blk := Bitmap.Alloc_Block (V);
 
       --  Lay down "." (-> self) and ".." (-> parent), ".." spanning the block.
       Buf.all := [others => 0];
       Put_U32 (Buf.all, 0, U32 (New_N));
       Put_U16 (Buf.all, 4, 12);
-      Put_U8  (Buf.all, 6, 1);
-      Put_U8  (Buf.all, 7, Dir.FT_Dir);
+      Put_U8 (Buf.all, 6, 1);
+      Put_U8 (Buf.all, 7, Dir.FT_Dir);
       Buf (8) := Character'Pos ('.');
       Put_U32 (Buf.all, 12, U32 (Parent_N));
       Put_U16 (Buf.all, 16, U16 (BS - 12));
-      Put_U8  (Buf.all, 18, 2);
-      Put_U8  (Buf.all, 19, Dir.FT_Dir);
+      Put_U8 (Buf.all, 18, 2);
+      Put_U8 (Buf.all, 19, Dir.FT_Dir);
       Buf (20) := Character'Pos ('.');
       Buf (21) := Character'Pos ('.');
       ESP32S3.Ext4.Block_Cache.Write (V.Cache, Blk, Buf.all);
       Free (Buf);
 
-      DI := (Mode       => 16#41ED#,          --  S_IFDIR | 0755
-             Size       => U64 (BS),
-             Flags      => 0,
-             Links      => 2,                  --  "." + the parent's entry
-             Blocks_512 => U64 (BS / 512),
-             I_Block    => [others => 0]);
+      DI :=
+        (Mode       => 16#41ED#,
+         --  S_IFDIR | 0755
+         Size       => U64 (BS),
+         Flags      => 0,
+         Links      => 2,
+         --  "." + the parent's entry
+         Blocks_512 => U64 (BS / 512),
+         I_Block    => [others => 0]);
       Put_U32 (DI.I_Block, 0, U32 (Blk));
       Inode.Write (V, New_N, DI, Fresh => True);
 
-      Dir.Add_Entry (V, Parent_I, Name, New_N, Dir.FT_Dir);
+      Dir.Add_Entry (V, Parent_N, Parent_I, Name, New_N, Dir.FT_Dir);
 
       Parent_I.Links := Parent_I.Links + 1;    --  the new dir's ".." -> parent
       Inode.Write (V, Parent_N, Parent_I, Fresh => False);
@@ -402,15 +421,16 @@ package body ESP32S3.Ext4.Writer is
    end Unlink;
 
    --  ext file_type byte for an inode.
-   function FType_Of (CI : Inode.Info) return U8 is
-     (if Inode.Is_Dir (CI) then Dir.FT_Dir
-      elsif Inode.Is_Symlink (CI) then Dir.FT_Symlink
-      else Dir.FT_Reg);
+   function FType_Of (CI : Inode.Info) return U8
+   is (if Inode.Is_Dir (CI)
+       then Dir.FT_Dir
+       elsif Inode.Is_Symlink (CI)
+       then Dir.FT_Symlink
+       else Dir.FT_Reg);
 
    --  Free the first Count data-block pointers of single-indirect block Sng,
    --  then Sng itself.
-   procedure Free_Single (V : in out Volume.Context; Sng : U32; Count : Natural)
-   is
+   procedure Free_Single (V : in out Volume.Context; Sng : U32; Count : Natural) is
       Ptr : Byte_Array (0 .. 3);
    begin
       if Sng = 0 then
@@ -431,9 +451,7 @@ package body ESP32S3.Ext4.Writer is
 
    --  Free a double-indirect block Dbl mapping Data_Count data blocks: every
    --  data block, each single-indirect child, then Dbl itself.
-   procedure Free_Double (V : in out Volume.Context; Dbl : U32;
-                          Data_Count : Natural)
-   is
+   procedure Free_Double (V : in out Volume.Context; Dbl : U32; Data_Count : Natural) is
       PPB  : constant Natural := V.SB.Block_Size / 4;
       Ptr  : Byte_Array (0 .. 3);
       Left : Natural := Data_Count;
@@ -443,8 +461,7 @@ package body ESP32S3.Ext4.Writer is
          return;
       end if;
       while Left > 0 loop
-         ESP32S3.Ext4.Block_Cache.Read_At
-           (V.Cache, Block_Number (Dbl), Slot * 4, Ptr);
+         ESP32S3.Ext4.Block_Cache.Read_At (V.Cache, Block_Number (Dbl), Slot * 4, Ptr);
          Free_Single (V, Get_U32 (Ptr, 0), Natural'Min (PPB, Left));
          Left := Left - Natural'Min (PPB, Left);
          Slot := Slot + 1;
@@ -455,9 +472,7 @@ package body ESP32S3.Ext4.Writer is
    --  Shrink a double-indirect region: free its data blocks [Keep, Old) and the
    --  single-indirect children that become empty, keeping the first Keep blocks
    --  (Keep > 0; for Keep = 0 use Free_Double, which also frees the double block).
-   procedure Free_Double_Tail (V : in out Volume.Context; Dbl : U32;
-                               Keep, Old : Natural)
-   is
+   procedure Free_Double_Tail (V : in out Volume.Context; Dbl : U32; Keep, Old : Natural) is
       PPB : constant Natural := V.SB.Block_Size / 4;
       Ptr : Byte_Array (0 .. 3);
    begin
@@ -465,26 +480,24 @@ package body ESP32S3.Ext4.Writer is
          return;
       end if;
       for Child in Keep / PPB .. (Old - 1) / PPB loop
-         ESP32S3.Ext4.Block_Cache.Read_At
-           (V.Cache, Block_Number (Dbl), Child * 4, Ptr);
+         ESP32S3.Ext4.Block_Cache.Read_At (V.Cache, Block_Number (Dbl), Child * 4, Ptr);
          declare
             Sng       : constant U32 := Get_U32 (Ptr, 0);
-            Keep_In   : constant Natural :=
-              (if Child = Keep / PPB then Keep mod PPB else 0);
+            Keep_In   : constant Natural := (if Child = Keep / PPB then Keep mod PPB else 0);
             Child_Old : constant Natural := Natural'Min (PPB, Old - Child * PPB);
          begin
-            if Keep_In = 0 then                  --  this child is fully freed
+            if Keep_In = 0 then
+               --  this child is fully freed
                Free_Single (V, Sng, Child_Old);
                Put_U32 (Ptr, 0, 0);
-               ESP32S3.Ext4.Block_Cache.Write_At
-                 (V.Cache, Block_Number (Dbl), Child * 4, Ptr);
-            elsif Sng /= 0 then                  --  straddling child: free its tail
+               ESP32S3.Ext4.Block_Cache.Write_At (V.Cache, Block_Number (Dbl), Child * 4, Ptr);
+            elsif Sng /= 0 then
+               --  straddling child: free its tail
                for S in Keep_In .. Child_Old - 1 loop
                   declare
                      SPtr : Byte_Array (0 .. 3);
                   begin
-                     ESP32S3.Ext4.Block_Cache.Read_At
-                       (V.Cache, Block_Number (Sng), S * 4, SPtr);
+                     ESP32S3.Ext4.Block_Cache.Read_At (V.Cache, Block_Number (Sng), S * 4, SPtr);
                      declare
                         P : constant U32 := Get_U32 (SPtr, 0);
                      begin
@@ -493,8 +506,7 @@ package body ESP32S3.Ext4.Writer is
                         end if;
                      end;
                      Put_U32 (SPtr, 0, 0);
-                     ESP32S3.Ext4.Block_Cache.Write_At
-                       (V.Cache, Block_Number (Sng), S * 4, SPtr);
+                     ESP32S3.Ext4.Block_Cache.Write_At (V.Cache, Block_Number (Sng), S * 4, SPtr);
                   end;
                end loop;
             end if;
@@ -513,7 +525,8 @@ package body ESP32S3.Ext4.Writer is
       --  data blocks) or a single block pointer (slow symlink) -- never the
       --  classic block map, so it must not run through the loops below.
       if Inode.Is_Symlink (CI) then
-         if CI.Blocks_512 /= 0 then               --  slow symlink: one block
+         if CI.Blocks_512 /= 0 then
+            --  slow symlink: one block
             declare
                P : constant U32 := Get_U32 (CI.I_Block, 0);
             begin
@@ -525,11 +538,9 @@ package body ESP32S3.Ext4.Writer is
          return;
       end if;
 
-      if Inode.Uses_Extents (CI)
-        or else Get_U32 (CI.I_Block, 56) /= 0      --  triple indirect
+      if Inode.Uses_Extents (CI) or else Get_U32 (CI.I_Block, 56) /= 0      --  triple indirect
       then
-         raise Unsupported_Feature
-           with "free of triple-indirect or extent-mapped inode";
+         raise Unsupported_Feature with "free of triple-indirect or extent-mapped inode";
       end if;
 
       for B in 0 .. Natural'Min (N_Blk, 12) - 1 loop
@@ -543,8 +554,7 @@ package body ESP32S3.Ext4.Writer is
       end loop;
 
       if N_Blk > 12 then
-         Free_Single (V, Get_U32 (CI.I_Block, 48),
-                      Natural'Min (N_Blk - 12, PPB));
+         Free_Single (V, Get_U32 (CI.I_Block, 48), Natural'Min (N_Blk - 12, PPB));
       end if;
       if N_Blk > 12 + PPB then
          Free_Double (V, Get_U32 (CI.I_Block, 52), N_Blk - 12 - PPB);
@@ -598,14 +608,12 @@ package body ESP32S3.Ext4.Writer is
    -- Rename --
    ------------
 
-   procedure Rename (V : in out Volume.Context;
-                     Old_Dir, Old_Name, New_Dir, New_Name : String)
-   is
-      ON, NN  : Inode_Number;
-      Old_DI  : Inode.Info;
-      New_DI  : Inode.Info;
-      Child   : Inode_Number;
-      CI      : Inode.Info;
+   procedure Rename (V : in out Volume.Context; Old_Dir, Old_Name, New_Dir, New_Name : String) is
+      ON, NN : Inode_Number;
+      Old_DI : Inode.Info;
+      New_DI : Inode.Info;
+      Child  : Inode_Number;
+      CI     : Inode.Info;
    begin
       Guard (V);
       ON := Path.Resolve (V, Old_Dir);
@@ -629,7 +637,37 @@ package body ESP32S3.Ext4.Writer is
       end if;
       Inode.Read (V, Child, CI);
 
-      Dir.Add_Entry (V, New_DI, New_Name, Child, FType_Of (CI));
+      --  Refuse to move a directory into itself or one of its own descendants:
+      --  re-parenting it there detaches the whole subtree into an unreachable
+      --  ".." cycle (every file under it orphaned).  Walk from the destination up
+      --  to the root; if Child is on that path, the destination is inside it.
+      if Inode.Is_Dir (CI) and then ON /= NN then
+         declare
+            Walk  : Inode_Number := NN;
+            WI    : Inode.Info;
+            Root  : constant Inode_Number := 2;      --  ext4 root inode
+            Steps : Natural := 0;
+         begin
+            loop
+               if Walk = Child then
+                  raise Use_Error
+                    with "rename would move a directory into its own subtree";
+               end if;
+               exit when Walk = Root;
+               Inode.Read (V, Walk, WI);
+               declare
+                  Parent : constant Inode_Number := Dir.Lookup (V, WI, "..");
+               begin
+                  exit when Parent = 0 or else Parent = Walk;   --  top / self-loop
+                  Walk := Parent;
+               end;
+               Steps := Steps + 1;
+               exit when Steps > 4096;                --  guard a corrupt cycle
+            end loop;
+         end;
+      end if;
+
+      Dir.Add_Entry (V, NN, New_DI, New_Name, Child, FType_Of (CI));
       declare
          R : constant Inode_Number := Dir.Remove_Entry (V, Old_DI, Old_Name);
          pragma Unreferenced (R);
@@ -671,14 +709,13 @@ package body ESP32S3.Ext4.Writer is
       if not Inode.Is_Reg (I) then
          raise Use_Error with "not a regular file";
       end if;
-      if Inode.Uses_Extents (I)
-        or else Get_U32 (I.I_Block, 56) /= 0          --  triple indirect
+      if Inode.Uses_Extents (I) or else Get_U32 (I.I_Block, 56) /= 0          --  triple indirect
       then
          raise Unsupported_Feature with "truncate of triple-indirect / extent file";
       end if;
 
       declare
-         Old_NB : constant Natural := Natural ((I.Size   + U64 (BS) - 1) / U64 (BS));
+         Old_NB : constant Natural := Natural ((I.Size + U64 (BS) - 1) / U64 (BS));
          New_NB : constant Natural := Natural ((New_Size + U64 (BS) - 1) / U64 (BS));
       begin
          if New_NB < Old_NB then
@@ -699,9 +736,9 @@ package body ESP32S3.Ext4.Writer is
             --  Single-indirect region [12 .. 12+PPB).
             if Old_NB > 12 then
                declare
-                  Keep : constant Natural := (if New_NB > 12 then New_NB - 12 else 0);
+                  Keep       : constant Natural := (if New_NB > 12 then New_NB - 12 else 0);
                   Old_Single : constant Natural := Natural'Min (Old_NB - 12, PPB);
-                  Sng  : constant U32 := Get_U32 (I.I_Block, 48);
+                  Sng        : constant U32 := Get_U32 (I.I_Block, 48);
                begin
                   if Keep < Old_Single then
                      if Keep = 0 then
@@ -730,10 +767,10 @@ package body ESP32S3.Ext4.Writer is
             --  Double-indirect region [12+PPB .. 12+PPB+PPB**2).
             if Old_NB > 12 + PPB then
                declare
-                  Keep : constant Natural :=
+                  Keep       : constant Natural :=
                     (if New_NB > 12 + PPB then New_NB - 12 - PPB else 0);
                   Old_Double : constant Natural := Old_NB - 12 - PPB;
-                  Dbl  : constant U32 := Get_U32 (I.I_Block, 52);
+                  Dbl        : constant U32 := Get_U32 (I.I_Block, 52);
                begin
                   if Keep = 0 then
                      Free_Double (V, Dbl, Old_Double);
@@ -757,6 +794,29 @@ package body ESP32S3.Ext4.Writer is
                I.Blocks_512 := U64 (New_NB + Meta) * U64 (BS / 512);
             end;
          end if;
+
+         --  Zero the unused tail of the last RETAINED block.  When shrinking to a
+         --  non-block-aligned size, [New_Size mod BS .. BS) of the final block
+         --  still holds the old bytes; POSIX requires a later re-extension (or a
+         --  sparse read) of that range to see zeros, so clear it now.  (Block
+         --  freeing above only drops whole blocks at index >= New_NB.)
+         if New_Size < I.Size then
+            declare
+               Tail_Off : constant Natural := Natural (New_Size mod U64 (BS));
+            begin
+               if Tail_Off /= 0 then
+                  declare
+                     Phys : constant Block_Number :=
+                       Block_Map.Logical_To_Physical (V, I, U64 (New_NB - 1));
+                     Tail : constant Byte_Array (Tail_Off .. BS - 1) := (others => 0);
+                  begin
+                     if Phys /= 0 then
+                        ESP32S3.Ext4.Block_Cache.Write_At (V.Cache, Phys, Tail_Off, Tail);
+                     end if;
+                  end;
+               end if;
+            end;
+         end if;
       end;
 
       I.Size := New_Size;
@@ -767,11 +827,10 @@ package body ESP32S3.Ext4.Writer is
    -- Link --
    ----------
 
-   procedure Link (V : in out Volume.Context;
-                   Target_Path, New_Dir, New_Name : String)
-   is
+   procedure Link (V : in out Volume.Context; Target_Path, New_Dir, New_Name : String) is
       TN  : constant Inode_Number := Path.Resolve (V, Target_Path);
       TI  : Inode.Info;
+      NDN : Inode_Number;
       NDI : Inode.Info;
    begin
       Guard (V);
@@ -779,14 +838,15 @@ package body ESP32S3.Ext4.Writer is
       if Inode.Is_Dir (TI) then
          raise Use_Error with "hard link to a directory";
       end if;
-      Inode.Read (V, Path.Resolve (V, New_Dir), NDI);
+      NDN := Path.Resolve (V, New_Dir);
+      Inode.Read (V, NDN, NDI);
       if not Inode.Is_Dir (NDI) then
          raise Use_Error with "link parent is not a directory";
       end if;
       if Dir.Lookup (V, NDI, New_Name) /= 0 then
          raise Use_Error with "link target already exists: " & New_Name;
       end if;
-      Dir.Add_Entry (V, NDI, New_Name, TN, FType_Of (TI));
+      Dir.Add_Entry (V, NDN, NDI, New_Name, TN, FType_Of (TI));
       TI.Links := TI.Links + 1;
       Inode.Write (V, TN, TI, Fresh => False);
    end Link;
@@ -795,10 +855,9 @@ package body ESP32S3.Ext4.Writer is
    -- Make_Symlink --
    ------------------
 
-   procedure Make_Symlink (V : in out Volume.Context;
-                           Dir_Path, Name, Target : String)
-   is
+   procedure Make_Symlink (V : in out Volume.Context; Dir_Path, Name, Target : String) is
       BS    : constant Natural := V.SB.Block_Size;
+      Dir_N : Inode_Number;
       Dir_I : Inode.Info;
       Child : Inode_Number;
       CI    : Inode.Info;
@@ -811,7 +870,8 @@ package body ESP32S3.Ext4.Writer is
          raise Use_Error with "symlink target longer than one block";
       end if;
 
-      Inode.Read (V, Path.Resolve (V, Dir_Path), Dir_I);
+      Dir_N := Path.Resolve (V, Dir_Path);
+      Inode.Read (V, Dir_N, Dir_I);
       if not Inode.Is_Dir (Dir_I) then
          raise Use_Error with "parent is not a directory";
       end if;
@@ -820,12 +880,14 @@ package body ESP32S3.Ext4.Writer is
       end if;
 
       Child := Bitmap.Alloc_Inode (V, As_Dir => False);
-      CI := (Mode       => 16#A1FF#,         --  S_IFLNK | 0777
-             Size       => U64 (Target'Length),
-             Flags      => 0,
-             Links      => 1,
-             Blocks_512 => 0,
-             I_Block    => [others => 0]);
+      CI :=
+        (Mode       => 16#A1FF#,
+         --  S_IFLNK | 0777
+         Size       => U64 (Target'Length),
+         Flags      => 0,
+         Links      => 1,
+         Blocks_512 => 0,
+         I_Block    => [others => 0]);
 
       if Target'Length < 60 then
          --  Fast symlink: the link text lives inline in the 60-byte i_block.
@@ -851,7 +913,7 @@ package body ESP32S3.Ext4.Writer is
          end;
       end if;
 
-      Dir.Add_Entry (V, Dir_I, Name, Child, Dir.FT_Symlink);
+      Dir.Add_Entry (V, Dir_N, Dir_I, Name, Child, Dir.FT_Symlink);
    end Make_Symlink;
 
 end ESP32S3.Ext4.Writer;

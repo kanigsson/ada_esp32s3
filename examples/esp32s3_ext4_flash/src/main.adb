@@ -52,10 +52,10 @@ with ESP32S3.SPI;
 with ESP32S3.W25Q;
 with ESP32S3.GPIO;
 with ESP32S3.Log;
-with ESP32S3.Block_Dev;             use ESP32S3.Block_Dev;
+with ESP32S3.Block_Dev; use ESP32S3.Block_Dev;
 with ESP32S3.Block_Dev.W25Q_Source;
 with ESP32S3.Block_Dev.WL;
-with ESP32S3.Ext4;                  use ESP32S3.Ext4;
+with ESP32S3.Ext4;      use ESP32S3.Ext4;
 with ESP32S3.Ext4.FS;
 with ESP32S3.Ext4.Inode;
 with Flash_Image;
@@ -64,12 +64,12 @@ with System.BB.CPU_Primitives.Multiprocessors;
 pragma Unreferenced (System.BB.CPU_Primitives.Multiprocessors);
 
 procedure Main is
-   package SPI  renames ESP32S3.SPI;
+   package SPI renames ESP32S3.SPI;
    package W25Q renames ESP32S3.W25Q;
-   package Log  renames ESP32S3.Log;
-   package BDW  renames ESP32S3.Block_Dev.W25Q_Source;
-   package WL   renames ESP32S3.Block_Dev.WL;
-   package FS   renames ESP32S3.Ext4.FS;
+   package Log renames ESP32S3.Log;
+   package BDW renames ESP32S3.Block_Dev.W25Q_Source;
+   package WL renames ESP32S3.Block_Dev.WL;
+   package FS renames ESP32S3.Ext4.FS;
 
    SCLK_Pin : constant := 1;
    MOSI_Pin : constant := 4;
@@ -77,8 +77,7 @@ procedure Main is
    CS_Pin   : constant ESP32S3.GPIO.Pin_Id := 21;
    Clock_Hz : constant := 8_000_000;
 
-   Flash   : W25Q.Flash :=
-     (Host => SPI.SPI2, Clock_Hz => Clock_Hz, CS_Pin => CS_Pin, others => <>);
+   Flash : W25Q.Flash := (Host => SPI.SPI2, Clock_Hz => Clock_Hz, CS_Pin => CS_Pin, others => <>);
 
    ID      : W25Q.JEDEC_ID;
    Mode_OK : Boolean;
@@ -100,13 +99,13 @@ procedure Main is
    end Drain;
 
    procedure Print_Text (Buf : Byte_Array; Last : Natural) is
-      Line : String (1 .. 60);
-      N    : Natural := 0;
+      Line  : String (1 .. 60);
+      Count : Natural := 0;
       procedure End_Line is
       begin
-         if N > 0 then
-            Log.Put (Line (1 .. N));
-            N := 0;
+         if Count > 0 then
+            Log.Put (Line (1 .. Count));
+            Count := 0;
          end if;
          Log.New_Line;
          Drain;
@@ -114,34 +113,35 @@ procedure Main is
    begin
       for I in 0 .. Last - 1 loop
          declare
-            C : constant Character := Character'Val (Natural (Buf (I)));
+            Ch : constant Character := Character'Val (Natural (Buf (I)));
          begin
-            if C = ASCII.LF then
+            if Ch = ASCII.LF then
                End_Line;
             else
-               N := N + 1;
-               Line (N) := (if Character'Pos (C) in 32 .. 126 then C else '.');
-               if N = Line'Last then     --  flush a very long line in pieces
+               Count := Count + 1;
+               Line (Count) := (if Character'Pos (Ch) in 32 .. 126 then Ch else '.');
+               if Count = Line'Last then
+                  --  flush a very long line in pieces
                   Log.Put (Line);
-                  N := 0;
+                  Count := 0;
                   Drain;
                end if;
             end if;
          end;
       end loop;
-      if N > 0 then
+      if Count > 0 then
          End_Line;
       end if;
    end Print_Text;
 
    --  A Byte_Array holding the bytes of Str (for Write_File).
    function To_Bytes (Str : String) return Byte_Array is
-      B : Byte_Array (0 .. Str'Length - 1);
+      Bytes : Byte_Array (0 .. Str'Length - 1);
    begin
-      for I in B'Range loop
-         B (I) := Interfaces.Unsigned_8 (Character'Pos (Str (Str'First + I)));
+      for I in Bytes'Range loop
+         Bytes (I) := Interfaces.Unsigned_8 (Character'Pos (Str (Str'First + I)));
       end loop;
-      return B;
+      return Bytes;
    end To_Bytes;
 
    --  Read one file by path and print its contents.
@@ -162,14 +162,15 @@ begin
    Log.Put_Line ("[ext4f] ext4 on wear-leveled SPI NOR flash (SPI2, CS=IO21)");
 
    SPI.Setup (SPI.SPI2);
-   SPI.Configure_Pins (SPI.SPI2, Sclk => SCLK_Pin, Mosi => MOSI_Pin,
-                       Miso => MISO_Pin);
+   SPI.Configure_Pins (SPI.SPI2, Sclk => SCLK_Pin, Mosi => MOSI_Pin, Miso => MISO_Pin);
 
    W25Q.Read_Identification (Flash, ID);
    W25Q.Initialize (Flash, Mode_OK);
    Log.Put ("[ext4f] flash ");
-   Log.Put_Hex (Unsigned_32 (ID.Manufacturer), 2); Log.Put (' ');
-   Log.Put_Hex (Unsigned_32 (ID.Memory_Type), 2);  Log.Put (' ');
+   Log.Put_Hex (Unsigned_32 (ID.Manufacturer), 2);
+   Log.Put (' ');
+   Log.Put_Hex (Unsigned_32 (ID.Memory_Type), 2);
+   Log.Put (' ');
    Log.Put_Hex (Unsigned_32 (ID.Capacity), 2);
    Log.Put_Line (", 4-byte mode: " & (if Mode_OK then "OK" else "FAILED"));
 
@@ -197,9 +198,7 @@ begin
          Sec  : Sector;
       begin
          for LS in 0 .. Flash_Image.FS_Sectors - 1 loop
-            if Next < Flash_Image.N_Stored
-              and then Flash_Image.Indices (Next) = LS
-            then
+            if Next < Flash_Image.N_Stored and then Flash_Image.Indices (Next) = LS then
                for B in Sec'Range loop
                   Sec (B) := Flash_Image.Blob (Next * 512 + B);
                end loop;
@@ -231,8 +230,40 @@ begin
 
          Note := Mnt.Create_File ("/", "written.txt");
          Mnt.Write_File
-           (Note, To_Bytes ("written on-device, no-journal commit to flash!"
-                            & ASCII.LF));
+           (Note, To_Bytes ("written on-device, no-journal commit to flash!" & ASCII.LF));
+
+         --  Regression test for the shrink-Truncate stale-tail fix: write a file
+         --  full of 0xAA, shrink it to a non-block-aligned 100 bytes, then grow it
+         --  back to 2000, and confirm the re-exposed gap [100 .. 2000) reads as
+         --  zeros (POSIX) rather than the stale 0xAA the old code left behind.
+         declare
+            Trunc_Inode : ESP32S3.Ext4.Inode_Number;
+            Trunc_Info  : ESP32S3.Ext4.Inode.Info;
+            Big         : constant Byte_Array (0 .. 4999) := (others => 16#AA#);
+            Back        : Byte_Array (0 .. 1999);
+            BLast       : Natural;
+            Pass        : Boolean := True;
+         begin
+            Trunc_Inode := Mnt.Create_File ("/", "trunc.bin");
+            Mnt.Write_File (Trunc_Inode, Big);
+            Mnt.Truncate (Trunc_Inode, 100);      --  shrink into block 0 (non-aligned)
+            Mnt.Truncate (Trunc_Inode, 2000);     --  re-extend, still within block 0
+            Mnt.Stat (Trunc_Inode, Trunc_Info);
+            Mnt.Read_File (Trunc_Info, 0, Back, BLast);
+            if BLast < 2000 then
+               Pass := False;            --  file did not grow back
+
+            else
+               for I in 100 .. 1999 loop
+                  if Back (I) /= 0 then
+                     Pass := False;
+                  end if;
+               end loop;
+            end if;
+            Log.Put_Line
+              ("[ext4f] truncate stale-tail test: " & (if Pass then "PASS" else "FAIL"));
+         end;
+
          Mnt.Commit;
          Mnt.Close;
          Log.Put ("[ext4f] created + committed /written.txt; WL moves now: ");

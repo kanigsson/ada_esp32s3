@@ -22,10 +22,10 @@ package body ESP32S3.QMI8658C is
 
    --  CTRL1: ADDR_AI (bit6) auto-increments the register pointer on burst reads;
    --  BE (bit5) left 0 => little-endian.  Both sensors run off the 2 MHz osc.
-   Ctrl1_Init    : constant Byte := 16#40#;   --  ADDR_AI = 1, BE = 0
+   Ctrl1_Init : constant Byte := 16#40#;   --  ADDR_AI = 1, BE = 0
 
    --  CTRL7: enable accelerometer (aEN, bit0) + gyroscope (gEN, bit1) = 6DOF.
-   Ctrl7_Enable  : constant Byte := 16#03#;
+   Ctrl7_Enable : constant Byte := 16#03#;
 
    --  RESET register command that triggers the soft reset.
    Reset_Command : constant Byte := 16#B0#;
@@ -38,11 +38,11 @@ package body ESP32S3.QMI8658C is
    --  Little-endian byte pair -> 16-bit signed (two's complement).
    ---------------------------------------------------------------------------
 
-   function To_I16 is
-     new Ada.Unchecked_Conversion (Interfaces.Unsigned_16, Interfaces.Integer_16);
+   function To_I16 is new Ada.Unchecked_Conversion (Interfaces.Unsigned_16, Interfaces.Integer_16);
 
-   function Signed (Lo, Hi : Byte) return Interfaces.Integer_16 is
-     (To_I16 (Interfaces.Unsigned_16 (Hi) * 256 + Interfaces.Unsigned_16 (Lo)));
+   function Signed (Lo, Hi : Byte) return Interfaces.Integer_16
+   is (To_I16 (Interfaces.Unsigned_16 (Hi) * 256 + Interfaces.Unsigned_16 (Lo)))
+   with SPARK_Mode => On;
 
    ---------------------------------------------------------------------------
    --  Register access on an already-acquired Session (Addr = the device's I2C
@@ -52,8 +52,7 @@ package body ESP32S3.QMI8658C is
    --  Set the address pointer (1-byte write), then stream Data'Length bytes from
    --  it (CTRL1.ADDR_AI auto-increments the pointer across the read).
    procedure Read_Regs
-     (S : Session; Addr : Slave_Address; Reg : Byte;
-      Data : out Byte_Array; Result : out Status)
+     (S : Session; Addr : Slave_Address; Reg : Byte; Data : out Byte_Array; Result : out Status)
    is
       Acked : Boolean;
    begin
@@ -66,8 +65,7 @@ package body ESP32S3.QMI8658C is
 
    --  Write Reg followed by Data in one transaction.
    procedure Write_Regs
-     (S : Session; Addr : Slave_Address; Reg : Byte;
-      Data : Byte_Array; Result : out Status)
+     (S : Session; Addr : Slave_Address; Reg : Byte; Data : Byte_Array; Result : out Status)
    is
       Acked : Boolean;
       Buf   : Byte_Array (0 .. Data'Length);
@@ -81,19 +79,17 @@ package body ESP32S3.QMI8658C is
    end Write_Regs;
 
    --  Read the 3 axes that start at Reg (6 bytes, little-endian L/H pairs).
-   procedure Read_Axes
-     (Dev : Device; Reg : Byte; V : out Axes; Result : out Status)
-   is
-      S : Session;
-      R : Byte_Array (0 .. 5);
+   procedure Read_Axes (Dev : Device; Reg : Byte; Values : out Axes; Result : out Status) is
+      S    : Session;
+      Regs : Byte_Array (0 .. 5);
    begin
-      V := (0, 0, 0);
+      Values := (0, 0, 0);
       Acquire (S, Dev.Host);
-      Read_Regs (S, Dev.Address, Reg, R, Result);
+      Read_Regs (S, Dev.Address, Reg, Regs, Result);
       if Result = OK then
-         V.X := Signed (R (0), R (1));
-         V.Y := Signed (R (2), R (3));
-         V.Z := Signed (R (4), R (5));
+         Values.X := Signed (Regs (0), Regs (1));
+         Values.Y := Signed (Regs (2), Regs (3));
+         Values.Z := Signed (Regs (4), Regs (5));
       end if;
    end Read_Axes;
 
@@ -107,11 +103,16 @@ package body ESP32S3.QMI8658C is
       Scl      : ESP32S3.GPIO.Pin_Id;
       Int_Pin  : ESP32S3.GPIO.Optional_Pin := ESP32S3.GPIO.No_Pin;
       Address  : ESP32S3.I2C.Slave_Address := Address_SA0_Low;
-      Host     : ESP32S3.I2C.I2C_Host      := ESP32S3.I2C.I2C0;
-      Clock_Hz : Positive                  := 400_000) is
+      Host     : ESP32S3.I2C.I2C_Host := ESP32S3.I2C.I2C0;
+      Clock_Hz : Positive := 400_000) is
    begin
-      Dev := (Host => Host, Address => Address, Sda => Sda, Scl => Scl,
-              Int_Pin => Int_Pin, others => <>);
+      Dev :=
+        (Host    => Host,
+         Address => Address,
+         Sda     => Sda,
+         Scl     => Scl,
+         Int_Pin => Int_Pin,
+         others  => <>);
       ESP32S3.I2C.Setup (Host, Clock_Hz => Clock_Hz);
       ESP32S3.I2C.Configure_Pins (Host, Scl => Scl, Sda => Sda);
    end Setup;
@@ -120,24 +121,22 @@ package body ESP32S3.QMI8658C is
    -- Interrupt_Pin --
    -------------------
 
-   function Interrupt_Pin (Dev : Device) return ESP32S3.GPIO.Optional_Pin is
-     (Dev.Int_Pin);
+   function Interrupt_Pin (Dev : Device) return ESP32S3.GPIO.Optional_Pin
+   is (Dev.Int_Pin);
 
    ------------------
    -- Read_Who_Am_I --
    ------------------
 
-   procedure Read_Who_Am_I
-     (Dev : Device; Id : out Interfaces.Unsigned_8; Result : out Status)
-   is
-      S : Session;
-      V : Byte_Array (0 .. 0);
+   procedure Read_Who_Am_I (Dev : Device; Id : out Interfaces.Unsigned_8; Result : out Status) is
+      S         : Session;
+      Reg_Value : Byte_Array (0 .. 0);
    begin
       Id := 0;
       Acquire (S, Dev.Host);
-      Read_Regs (S, Dev.Address, Reg_Who_Am_I, V, Result);
+      Read_Regs (S, Dev.Address, Reg_Who_Am_I, Reg_Value, Result);
       if Result = OK then
-         Id := Interfaces.Unsigned_8 (V (0));
+         Id := Interfaces.Unsigned_8 (Reg_Value (0));
       end if;
    end Read_Who_Am_I;
 
@@ -159,15 +158,15 @@ package body ESP32S3.QMI8658C is
    procedure Configure
      (Dev    : in out Device;
       Accel  : Accel_Range := Range_8G;
-      Gyro   : Gyro_Range  := Range_512DPS;
+      Gyro   : Gyro_Range := Range_512DPS;
       Rate   : Output_Rate := ODR_235_Hz;
       Result : out Status)
    is
       S   : Session;
-      ODR : constant Byte := Byte (Output_Rate'Pos (Rate));
+      ODR : constant Byte := Byte (Output_Rate'Pos (Rate));   --  output data rate nibble
    begin
       Dev.Accel_Rng := Accel;
-      Dev.Gyro_Rng  := Gyro;
+      Dev.Gyro_Rng := Gyro;
 
       Acquire (S, Dev.Host);
 
@@ -178,15 +177,15 @@ package body ESP32S3.QMI8658C is
       end if;
 
       --  Accelerometer full scale (aFS<6:4>) + output rate (aODR<3:0>).
-      Write_Regs (S, Dev.Address, Reg_Ctrl2,
-                  (1 => Byte (Accel_Range'Pos (Accel)) * 16 or ODR), Result);
+      Write_Regs
+        (S, Dev.Address, Reg_Ctrl2, (1 => Byte (Accel_Range'Pos (Accel)) * 16 or ODR), Result);
       if Result /= OK then
          return;
       end if;
 
       --  Gyroscope full scale (gFS<6:4>) + output rate (gODR<3:0>).
-      Write_Regs (S, Dev.Address, Reg_Ctrl3,
-                  (1 => Byte (Gyro_Range'Pos (Gyro)) * 16 or ODR), Result);
+      Write_Regs
+        (S, Dev.Address, Reg_Ctrl3, (1 => Byte (Gyro_Range'Pos (Gyro)) * 16 or ODR), Result);
       if Result /= OK then
          return;
       end if;
@@ -199,8 +198,7 @@ package body ESP32S3.QMI8658C is
    -- Read_Accelerometer --
    -----------------------
 
-   procedure Read_Accelerometer
-     (Dev : Device; A : out Axes; Result : out Status) is
+   procedure Read_Accelerometer (Dev : Device; A : out Axes; Result : out Status) is
    begin
       Read_Axes (Dev, Reg_Accel_X_L, A, Result);
    end Read_Accelerometer;
@@ -209,8 +207,7 @@ package body ESP32S3.QMI8658C is
    -- Read_Gyroscope --
    --------------------
 
-   procedure Read_Gyroscope
-     (Dev : Device; G : out Axes; Result : out Status) is
+   procedure Read_Gyroscope (Dev : Device; G : out Axes; Result : out Status) is
    begin
       Read_Axes (Dev, Reg_Gyro_X_L, G, Result);
    end Read_Gyroscope;
@@ -219,17 +216,16 @@ package body ESP32S3.QMI8658C is
    -- Read_Temperature --
    ----------------------
 
-   procedure Read_Temperature
-     (Dev : Device; Raw : out Interfaces.Integer_16; Result : out Status)
+   procedure Read_Temperature (Dev : Device; Raw : out Interfaces.Integer_16; Result : out Status)
    is
-      S : Session;
-      R : Byte_Array (0 .. 1);
+      S    : Session;
+      Regs : Byte_Array (0 .. 1);
    begin
       Raw := 0;
       Acquire (S, Dev.Host);
-      Read_Regs (S, Dev.Address, Reg_Temp_L, R, Result);
+      Read_Regs (S, Dev.Address, Reg_Temp_L, Regs, Result);
       if Result = OK then
-         Raw := Signed (R (0), R (1));
+         Raw := Signed (Regs (0), Regs (1));
       end if;
    end Read_Temperature;
 
@@ -237,19 +233,17 @@ package body ESP32S3.QMI8658C is
    -- Data_Ready --
    ----------------
 
-   procedure Data_Ready
-     (Dev : Device; Accel, Gyro : out Boolean; Result : out Status)
-   is
-      S : Session;
-      V : Byte_Array (0 .. 0);
+   procedure Data_Ready (Dev : Device; Accel, Gyro : out Boolean; Result : out Status) is
+      S         : Session;
+      Reg_Value : Byte_Array (0 .. 0);
    begin
       Accel := False;
-      Gyro  := False;
+      Gyro := False;
       Acquire (S, Dev.Host);
-      Read_Regs (S, Dev.Address, Reg_Status0, V, Result);
+      Read_Regs (S, Dev.Address, Reg_Status0, Reg_Value, Result);
       if Result = OK then
-         Accel := (V (0) and Status_Accel_Ready) /= 0;
-         Gyro  := (V (0) and Status_Gyro_Ready)  /= 0;
+         Accel := (Reg_Value (0) and Status_Accel_Ready) /= 0;
+         Gyro := (Reg_Value (0) and Status_Gyro_Ready) /= 0;
       end if;
    end Data_Ready;
 
@@ -258,11 +252,26 @@ package body ESP32S3.QMI8658C is
    ---------------------------------
 
    --  Accel: 16384 / 8192 / 4096 / 2048 LSB/g for 2 / 4 / 8 / 16 g.
-   function Accel_LSB_Per_G (Dev : Device) return Positive is
-     (2 ** (14 - Accel_Range'Pos (Dev.Accel_Rng)));
+   --  (Closed-form 2**(14 - aFS); a case keeps the exponent linear for proof.)
+   function Accel_LSB_Per_G (Dev : Device) return Positive
+   is (case Dev.Accel_Rng is
+         when Range_2G  => 16_384,
+         when Range_4G  => 8_192,
+         when Range_8G  => 4_096,
+         when Range_16G => 2_048)
+   with SPARK_Mode => On;
 
-   --  Gyro: 2048 .. 16 LSB/dps for 16 .. 2048 dps.
-   function Gyro_LSB_Per_DPS (Dev : Device) return Positive is
-     (2 ** (11 - Gyro_Range'Pos (Dev.Gyro_Rng)));
+   --  Gyro: 2048 .. 16 LSB/dps for 16 .. 2048 dps (closed-form 2**(11 - gFS)).
+   function Gyro_LSB_Per_DPS (Dev : Device) return Positive
+   is (case Dev.Gyro_Rng is
+         when Range_16DPS   => 2_048,
+         when Range_32DPS   => 1_024,
+         when Range_64DPS   => 512,
+         when Range_128DPS  => 256,
+         when Range_256DPS  => 128,
+         when Range_512DPS  => 64,
+         when Range_1024DPS => 32,
+         when Range_2048DPS => 16)
+   with SPARK_Mode => On;
 
 end ESP32S3.QMI8658C;

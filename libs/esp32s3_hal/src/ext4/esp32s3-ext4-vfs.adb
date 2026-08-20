@@ -1,3 +1,5 @@
+with ESP32S3.Ext4.Path_Scan;
+
 package body ESP32S3.Ext4.VFS is
 
    type Entry_Rec is record
@@ -24,10 +26,11 @@ package body ESP32S3.Ext4.VFS is
       end if;
    end Add;
 
-   function Count return Natural is (N);
+   function Count return Natural
+   is (N);
 
-   function Name (I : Positive) return String is
-     (Table (I).Name (1 .. Table (I).Len));
+   function Name (I : Positive) return String
+   is (Table (I).Name (1 .. Table (I).Len));
 
    -------------
    -- Resolve --
@@ -41,40 +44,34 @@ package body ESP32S3.Ext4.VFS is
       Found     : out Boolean;
       Is_Root   : out Boolean)
    is
-      First, Last : Natural;   --  bounds of the leading path component
    begin
-      FS        := null;
-      Found     := False;
-      Is_Root   := False;
+      FS := null;
+      Found := False;
+      Is_Root := False;
       Sub_First := Path'First;
-      Sub_Last  := Path'First - 1;        --  empty by default
+      Sub_Last := Path'First - 1;        --  empty by default
 
       if Path'Length = 0 or else Path = "/" then
          Is_Root := True;
          return;
       end if;
 
-      --  Leading component = the run of non-'/' characters after the first '/'.
-      First := Path'First;
-      while First <= Path'Last and then Path (First) = '/' loop
-         First := First + 1;
-      end loop;
-      Last := First;
-      while Last <= Path'Last and then Path (Last) /= '/' loop
-         Last := Last + 1;
-      end loop;
-      --  Component is Path (First .. Last - 1); the remainder begins at Last
-      --  ("/x/y", or empty when the path is exactly the mount point).
-
-      for I in 1 .. N loop
-         if Path (First .. Last - 1) = Table (I).Name (1 .. Table (I).Len) then
-            FS        := Table (I).FS;
-            Found     := True;
-            Sub_First := Last;
-            Sub_Last  := Path'Last;
-            return;
-         end if;
-      end loop;
+      --  Leading component = the run of non-'/' characters after the first '/'
+      --  (the scan is proved in-bounds; see ESP32S3.Ext4.Path_Scan).  The
+      --  remainder begins at C.Next ("/x/y", or empty at the mount point).
+      declare
+         C : constant Path_Scan.Component := Path_Scan.Next_Component (Path, Path'First);
+      begin
+         for I in 1 .. N loop
+            if Path (C.First .. C.Last) = Table (I).Name (1 .. Table (I).Len) then
+               FS := Table (I).FS;
+               Found := True;
+               Sub_First := C.Next;
+               Sub_Last := Path'Last;
+               return;
+            end if;
+         end loop;
+      end;
    end Resolve;
 
 end ESP32S3.Ext4.VFS;

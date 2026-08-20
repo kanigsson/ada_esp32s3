@@ -35,16 +35,16 @@ procedure Main is
 
    --  Count cross-check: run for this much *runtime* time and expect Tick_Rate_Hz
    --  * 0.050 s = 50_000 ticks back from the (independently clocked) timer.
-   Count_Window  : constant Time_Span := Milliseconds (50);
+   Count_Window   : constant Time_Span := Milliseconds (50);
    Expected_Count : constant := 50_000;         --  Tick_Rate_Hz * 0.050 s
    Count_Tol_Frac : constant := 50;             --  pass within Expected/50 = 2 %
 
    --  One-shot alarm: fire when the counter reaches this tick (30_000 us = 30 ms).
-   Alarm_Ticks   : constant := 30_000;          --  30 ms at 1 us/tick
-   Alarm_Tol_Us  : constant := 5_000;           --  generous slack for the poll loop
+   Alarm_Ticks  : constant := 30_000;          --  30 ms at 1 us/tick
+   Alarm_Tol_Us : constant := 5_000;           --  generous slack for the poll loop
 
    --  Bound the busy-poll waiting for the alarm so a missed alarm can't hang.
-   Poll_Guard    : constant := 50_000_000;
+   Poll_Guard : constant := 50_000_000;
 
    --  "[timer] 1 MHz count over 50 ms: expected~%d measured=%d  %s\n".
    procedure Count_Result (Expected, Measured : Integer; Ok : Boolean) is
@@ -58,8 +58,7 @@ procedure Main is
    end Count_Result;
 
    --  "[timer] alarm@30000: fired=%d at~%d us  %s\n" (fired printed as 0/1).
-   procedure Alarm_Result (Fired : Boolean; Elapsed_Us : Integer; Ok : Boolean)
-   is
+   procedure Alarm_Result (Fired : Boolean; Elapsed_Us : Integer; Ok : Boolean) is
    begin
       Put ("[timer] alarm@30000: fired=");
       Put (Boolean'Pos (Fired));
@@ -74,48 +73,48 @@ begin
    Put_Line ("[timer] bare-metal general-purpose timer self-test");
 
    declare
-      T : Timer;
+      Timer_Handle : Timer;
    begin
-      Claim (T, TIMG0);
-      Configure (T, Tick_Hz => Tick_Rate_Hz);    --  1 tick = 1 us
+      Claim (Timer_Handle, TIMG0);
+      Configure (Timer_Handle, Tick_Hz => Tick_Rate_Hz);    --  1 tick = 1 us
 
       --  Count test: run for 50 ms of runtime time, expect ~50000 ticks.
-      Reset (T);
-      Start (T);
+      Reset (Timer_Handle);
+      Start (Timer_Handle);
       delay until Clock + Count_Window;
       declare
-         Measured : constant Ticks := Value (T);
-         Ok : constant Boolean :=
+         Measured : constant Ticks := Value (Timer_Handle);
+         Ok       : constant Boolean :=
            abs (Integer (Measured) - Expected_Count)
-             <= Expected_Count / Count_Tol_Frac;   --  within 2 %
+           <= Expected_Count / Count_Tol_Frac;   --  within 2 %
       begin
          Count_Result (Expected_Count, Integer (Measured), Ok);
       end;
-      Stop (T);
+      Stop (Timer_Handle);
 
       --  Alarm test: reset, alarm at 30000 ticks (30 ms), run and wait for it.
-      Reset (T);
-      Set_Alarm (T, Alarm_Ticks);
+      Reset (Timer_Handle);
+      Set_Alarm (Timer_Handle, Alarm_Ticks);
       declare
-         T0    : constant Time := Clock;
-         Guard : Natural := Poll_Guard;
-         Fired : Boolean := False;
-         Us    : Integer;
+         Start_Time : constant Time := Clock;
+         Guard      : Natural := Poll_Guard;
+         Fired      : Boolean := False;
+         Elapsed_Us : Integer;
       begin
-         Start (T);
+         Start (Timer_Handle);
          while not Fired and then Guard > 0 loop
-            Fired := Alarm_Fired (T);
+            Fired := Alarm_Fired (Timer_Handle);
             Guard := Guard - 1;
          end loop;
-         Us := Integer (To_Duration (Clock - T0) * 1_000_000.0);
+         Elapsed_Us := Integer (To_Duration (Clock - Start_Time) * 1_000_000.0);
          --  Should fire near 30 ms (30000 us); allow generous slack for the
          --  polling loop and clock granularity.
-         Alarm_Result (Fired, Us,
-                       Fired and then abs (Us - Alarm_Ticks) <= Alarm_Tol_Us);
-         Clear_Alarm (T);
-         Stop (T);
+         Alarm_Result
+           (Fired, Elapsed_Us, Fired and then abs (Elapsed_Us - Alarm_Ticks) <= Alarm_Tol_Us);
+         Clear_Alarm (Timer_Handle);
+         Stop (Timer_Handle);
       end;
-   end;                                  --  T finalizes -> stopped, released
+   end;                                  --  Timer_Handle finalizes -> stopped, released
 
    Put_Line ("[timer] done.");
 

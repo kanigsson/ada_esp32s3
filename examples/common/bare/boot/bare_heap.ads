@@ -8,6 +8,7 @@ with Interfaces.C;
 --  __bare_heap_end -> the leftover-DRAM or PSRAM region, chosen in bare_build.sh
 --  so this unit is arena-agnostic), and the per-task primary-stack reclamation
 --  hook for the full profile.  Linked only for the heap profiles.
+
 package Bare_Heap is
 
    function Malloc (N : Interfaces.C.size_t) return System.Address;
@@ -16,12 +17,19 @@ package Bare_Heap is
    procedure Free (P : System.Address);
    pragma Export (C, Free, "free");
 
-   function Realloc (P : System.Address; N : Interfaces.C.size_t)
-                     return System.Address;
+   function Realloc (P : System.Address; N : Interfaces.C.size_t) return System.Address;
    pragma Export (C, Realloc, "realloc");
 
    function Calloc (Nmemb, Size : Interfaces.C.size_t) return System.Address;
    pragma Export (C, Calloc, "calloc");
+
+   --  Live free-payload byte count of the arena (Tlsf_Core.Free_Bytes), read
+   --  under the allocator lock.  Exported so the Wi-Fi OS adapter's
+   --  get_free_heap_size can report a real figure without the wifi library
+   --  depending on this boot-side unit (it links against the symbol, as with
+   --  malloc).
+   function Heap_Free_Bytes return Interfaces.C.size_t;
+   pragma Export (C, Heap_Free_Bytes, "__bare_heap_free_bytes");
 
    --  Free a terminated task's heap-allocated primary stack -- but only once the
    --  thread is no longer the running thread on either core (else a cross-core

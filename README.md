@@ -7,6 +7,15 @@ Ada and Xtensa assembly. **FreeRTOS never runs** (its scheduler isn't even
 linked) and there is **no ESP-IDF** in the build: every example compiles with
 Alire GNAT alone and boots through our own minimal 2nd-stage bootloader.
 
+The one exception is the **optional Wi-Fi driver** ([`libs/esp32s3_wifi`](libs/esp32s3_wifi)):
+the radio's lower-MAC and PHY are only shipped by Espressif as **binaries**, so it
+links their Wi-Fi/PHY libraries — which are **Apache-2.0** and *fetched, not
+committed* ([`tools/fetch-wifi-blobs.sh`](tools/fetch-wifi-blobs.sh) pins them to
+exact upstream commits and verifies each by sha256). Everything around them —
+the OS adapter (which maps the blob's RTOS calls onto our Jorvik tasks, so
+FreeRTOS still never runs), the WPA2 supplicant, and the whole TCP/IP + TLS
+stack — is pure Ada.
+
 ## Hardware validation — full-board retest (2026-06-24)
 
 Every driver and the whole runtime were re-verified on real silicon, on a
@@ -38,7 +47,9 @@ It is built in three layers:
 3. **A pure-Ada ext2/3/4 filesystem with a JBD2 journal**
    ([`libs/esp32s3_hal/src/ext4`](libs/esp32s3_hal/src/ext4)) — mounts real ext4
    SD cards (read, write, crash recovery) and is cross-validated against the Linux
-   kernel's own `e2fsck`.
+   kernel's own `e2fsck`. Alongside it, **a pure-Ada FAT16 reader**
+   ([`libs/esp32s3_hal/src/fat16`](libs/esp32s3_hal/src/fat16)) for the volumes a
+   Windows PC has to be able to read and write.
 
 > New here? Start with **[QUICKSTART.md](QUICKSTART.md)**. For the developer
 > tooling and IDE setup see **[TOOLING.md](TOOLING.md)**. For the long-form
@@ -49,23 +60,26 @@ It is built in three layers:
 ## Blob-free PSRAM bring-up with a real timing tune
 
 Reinforcing the *no-ESP-IDF* claim, the 2nd-stage bootloader's external octal-PSRAM
-bring-up is now **entirely from-source** — all five vendored IDF objects (the
-`mspi_timing`/GPIO config *and* the chip init) were reverse-engineered live over JTAG
-and replaced with ~200 lines of readable C
-([`mspi_timing_src.c`](examples/common/bare/bootloader/mspi_timing_src.c) +
-[`psram_impl_src.c`](examples/common/bare/bootloader/psram_impl_src.c)). The bring-up
-now calls only documented ROM functions: mode-register programming and the
-connectivity probe go through the ROM OPI helper, and the controller config is written
-from the captured (golden) register state.
+bring-up is now **entirely from-source, and entirely Ada** — all five vendored IDF
+objects (the `mspi_timing`/GPIO config *and* the chip init) were reverse-engineered
+live over JTAG, replaced first with readable C and then ported to ZFP Ada
+([`boot_psram.adb`](examples/common/bare/bootloader/src/boot_psram.adb)); the
+bootloader now has no C at all, only Ada plus its assembly prologue. The bring-up
+calls only documented ROM functions: mode-register programming and the connectivity
+probe go through the ROM OPI helper, and the controller config is written from the
+captured (golden) register state.
 
 The PSRAM **din sampling is also genuinely calibrated now**. The IDF blob runs its
 tuning sweep at 20 MHz — where the sampling phase is irrelevant — so it always falls
 back to a vendor default that actually *fails* at the 80 MHz operating speed
 (previously papered over by a hand-coded override). The replacement sweeps the din at
 the real 80 MHz over a *bounded* SPI1 transaction (a wrong setting returns garbage
-instead of stalling the bus), finds the true timing window, and centres on it — a
-per-board measurement with no magic constant, validated end-to-end by the example's
-1 MB checksum. Full write-up:
+instead of stalling the bus) — but it deliberately does **not** simply centre on that
+window: the SPI1 eye is wider than, and offset from, the cache's own SPI0 eye. A
+one-off async-preload cache probe measured the real cache eye, and the tune prefers
+**din mode 1**, which sits inside it on every octal board tested, whenever the sweep
+shows that mode in-window. Validated end-to-end by the example's 1 MB checksum. Full
+write-up:
 [PSRAM_BRINGUP_RESEARCH.md](examples/common/bare/bootloader/PSRAM_BRINGUP_RESEARCH.md).
 
 ## What runs on real silicon
@@ -81,15 +95,14 @@ per-board measurement with no magic constant, validated end-to-end by the exampl
 - **Single-precision FPU** state preserved across context switches.
 - **ACATS 4.2 conformance** on hardware — **0 genuine failures on every profile**
   (`full`: 1,286+ PASS one-test-per-image; see below).
-- **25+ peripheral drivers** and a **pure-Ada ext4 filesystem** (most drivers
+- **25+ peripheral drivers** and **pure-Ada ext4 + FAT16 filesystems** (most drivers
   ship with a hardware self-test; see [Testing status](#testing-status)).
 
 ## Quick start
 
 ```sh
-git clone --recurse-submodules \
-    https://github.com/rowsail/ada-bare-metal-esp32s3.git
-cd ada-bare-metal-esp32s3
+git clone https://github.com/rowsail/ada_esp32s3.git
+cd ada_esp32s3                # or unzip a release archive -- no submodules
 ./x flash smp_empty           # build + flash the empty SMP skeleton
 ./x monitor                   # watch the console
 ```
@@ -118,9 +131,10 @@ unrestricted runtime. See the book's profile chapter and the
 
 ## Examples
 
-All 31 examples share the same FreeRTOS-free bare boot
+All 96 examples share the same FreeRTOS-free bare boot
 ([`examples/common/bare/`](examples/common/bare)); build/flash any with
-`./x flash <short-name>` (the `esp32s3_` prefix is optional).
+`./x flash <short-name>` (the `esp32s3_` prefix is optional). Run `./x list` for
+the full set with each one's runtime profile — the tables below are a selection.
 
 **Boot**
 | Example | What it is |
@@ -165,6 +179,17 @@ All 31 examples share the same FreeRTOS-free bare boot
 | `esp32s3_rendezvous` | `full` profile: a server task with entries served by selective `accept` |
 | `esp32s3_full_intr` | `full` profile: `pragma Attach_Handler` / `Ada.Interrupts` on HW |
 
+**Wi-Fi** (link the fetched Apache-2.0 Espressif blobs — run
+[`tools/fetch-wifi-blobs.sh`](tools/fetch-wifi-blobs.sh) once, or set `IDF_PATH`;
+put your network in the gitignored `src/wifi_credentials.ads`)
+| Example | What it is |
+|---|---|
+| `esp32s3_wifi_scan` | Bring up the radio and list nearby access points |
+| `esp32s3_wifi_sniff` | Promiscuous-mode 802.11 packet capture |
+| `esp32s3_wifi_dns` | Associate + resolve a hostname (`DNS_Client`) |
+| `esp32s3_wifi_http` | GET a URL over the pure-Ada software TCP stack |
+| `esp32s3_wifi_tls` | **Pure-Ada TLS 1.3 HTTPS** end-to-end: assoc → DHCP → DNS → NTP → TLS handshake → chain-validate to ISRG Root X1 → live fetch |
+
 **Diagnostics**
 | Example | What it is |
 |---|---|
@@ -172,8 +197,10 @@ All 31 examples share the same FreeRTOS-free bare boot
 
 ## The peripheral HAL
 
-[`libs/esp32s3_hal`](libs/esp32s3_hal) is a reusable Alire library
-(`with "esp32s3_hal.gpr";`) of task-safe drivers built on an svd2ada register
+[`libs/esp32s3_hal`](libs/esp32s3_hal) is a reusable GPR library project
+(`with "esp32s3_hal.gpr";` — resolved by name via `GPR_PROJECT_PATH`, which
+`export.sh` sets; it is not an Alire crate, and only the runtime in `crates/` is)
+of task-safe drivers built on an svd2ada register
 layer: GPIO, SPI, I2C, UART, GDMA, I2S, LEDC, RMT, PCNT, SDM, MCPWM, GP timers,
 ADC, capacitive touch, RTC + RTC-IO, LCD (i80), TWAI/CAN, hardware crypto
 (SHA/AES), RNG, and SD (SPI + native SDHOST). Each is a thin private register
@@ -192,6 +219,72 @@ rootless host test harness that checks every operation against
 `mke2fs`/`debugfs`/`e2fsck` (that harness lives in the development repository).
 It is **host-verified only** — the on-device path (`examples/esp32s3_ext4`, over
 the SD driver) has not yet been validated on hardware.
+
+## The pure-Ada FAT16 filesystem
+
+[`libs/esp32s3_hal/src/fat16`](libs/esp32s3_hal/src/fat16) is the filesystem to
+reach for when a **PC** has to see the medium. A device that exposes its storage
+over USB mass storage appears as a removable drive; format it FAT and Windows,
+macOS and Linux all mount it with no driver and no ceremony. ext4 is the better
+filesystem, but only Linux mounts it.
+
+`ESP32S3.Fat16` reads — mount, list, open, read, seek — with **long filenames**,
+from either an MBR-partitioned disk (what Windows expects on a USB stick) or a
+bare boot sector at LBA 0. `ESP32S3.Fat16.Mkfs` formats blank media, choosing
+4 KB clusters aligned to the NOR erase unit so the block layer's
+read-modify-write stays one erase per cluster written. FAT12 and FAT32 volumes
+are recognised and *refused* rather than misread. Both sit on
+`ESP32S3.Block_Dev`, so the same sources run over SPI NOR flash, an SD card, or
+a file-backed device in the test harness.
+
+It is **host-verified**: the development repository's harness makes three
+independent implementations agree about every volume — the Ada code, the host's
+own `dosfstools` (`mkfs.fat` writes volumes it must read, `fsck.fat` checks
+volumes it writes), and a FAT16 writer written from the specification rather
+than from the Ada source.
+
+## Programming another ESP32
+
+[`libs/esp32s3_hal/src/esp_loader`](libs/esp32s3_hal/src/esp_loader) speaks the
+ESP32 serial ROM-bootloader protocol as the **host**, so a board can flash
+another ESP32 over a UART — the device-side twin of what `esptool` (and this
+SDK's own `examples/common/bare/espflash`) does from a PC. A production jig, a
+field programmer, or a board that reflashes its own daughterboard all need this,
+and none of them should have to run Python.
+
+`ESP32S3.Esp_Loader` connects (reset into the download loader, then SYNC),
+raises the baud rate, and **streams** images: `Begin_Image` declares the length,
+`Write` takes whatever chunks the source produces, and full 1 KB blocks go out
+as they fill. Flashing a megabyte therefore costs a kilobyte of RAM, and a
+truncated source is an error rather than a corrupt target.
+`ESP32S3.Esp_Loader.Serial_Link` is the ready-made transport over a UART and two
+GPIOs. Only the ROM loader is spoken — no downloadable stub, so no compression;
+that costs transfer time and nothing else.
+
+**The whole family.** `Connect` identifies the target, because the ROM protocol
+is *not* uniform and guessing wrong corrupts flash rather than failing cleanly:
+the original ESP32 ends every reply with four status bytes instead of two, the
+ESP32 and ESP8266 take a shorter `FLASH_BEGIN` payload, and the ESP8266 has no
+`SPI_ATTACH` at all plus a bug in how it sizes an erase. Identification uses
+`GET_SECURITY_INFO` where the chip supports it (ESP32-S3 and later) and the
+magic register otherwise (ESP8266, ESP32, ESP32-S2) — ESP8266, ESP32, S2, S3,
+C2, C3, C5, C6, C61, H2, H21, H4, P4, S31 and E22. A chip newer than the table
+still connects, as `Unknown`, and is driven with the modern defaults.
+
+**Pass-through too.** `ESP32S3.Esp_Loader.Auto_Reset` is the auto-reset circuit
+every ESP development board has, in software: when a board sits between a PC and
+a target as a USB-serial bridge, esptool on the PC expects to reach the target's
+ROM loader by wiggling DTR and RTS, and this makes that work. It reproduces the
+real circuit's cross-coupling — so a terminal emulator asserting both lines on
+open does not reset the target — and emulates its capacitor, so esptool's
+`ClassicReset` (which moves the lines one at a time) works regardless of what
+the target board has on its EN pin.
+
+It is **host-verified only**: the development repository drives it against a
+simulated ROM that validates every frame it is sent, impersonating each chip
+family in turn — and deliberately breaks the per-chip handling three ways to
+prove those checks bite. The real ROM's timing and quirks still want a target
+board on the end of a real UART.
 
 ## Testing status
 
@@ -214,6 +307,8 @@ Drivers and components that are **not hardware-verified** and need testing:
 | `SDMMC` (native SDHOST) | compiles; no-card smoke test only | test against a real card |
 | Temperature sensor | compiles | run on hardware |
 | ext4 filesystem | host-verified vs `e2fsck` only | validate on-device over SD |
+| FAT16 filesystem | host-verified vs `dosfstools` only | validate on-device over SPI NOR |
+| ESP serial bootloader client | host-verified vs a simulated ROM only | validate against a real target over UART |
 
 ## ACATS conformance
 
@@ -256,7 +351,7 @@ crates/
   bb-runtimes/      AdaCore bb-runtimes fork with the esp32s3 board (submodule)
   xtensa-dynconfig/ the Xtensa core-config plugin the toolchain needs
 libs/
-  esp32s3_hal/      the reusable peripheral HAL + the pure-Ada ext4 filesystem
+  esp32s3_hal/      the reusable peripheral HAL + the pure-Ada ext4/FAT16 filesystems
 examples/           the flashable examples (each owns its board.ads)
   common/bare/      the shared FreeRTOS-free boot (bootloader, start.S, vectors, glue)
 book/               the long-form guide (LaTeX sources + main.pdf)

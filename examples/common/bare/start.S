@@ -21,6 +21,16 @@ _start:
 	movi	a0, _vector_table
 	wsr.vecbase	a0
 	rsync
+	/* Clear any hardware break/watch state left armed across a soft reset
+	   (the FULL profile's recoverable-stack-overflow guard arms DBREAK; a
+	   stale one fires as a debuggerless DebugException on the next boot's
+	   unrelated data).  DBREAKA/IBREAKA need no clearing -- the C bits in
+	   DBREAKC / IBREAKENABLE gate them. */
+	movi	a0, 0
+	wsr.dbreakc0	a0
+	wsr.dbreakc1	a0
+	wsr.ibreakenable	a0
+	isync
 	/* PS must match what the GNARL runtime assumes for a task's window context
 	   (s-bbcppr__xtensa.adb Initial_PS = 0x0005_002F): WOE=1 (window overflow
 	   detection), CALLINC=1 (frame entered as if call4'd) and UM=1 (user vector
@@ -96,36 +106,26 @@ _start:
 	movi	a11, 0x000003fc		/* CACHE_DROM_MMU_MAX_END(0x400) - 4 */
 	call4	Cache_Set_IDROM_MMU_Size
 	call4	Cache_Invalidate_ICache_All
-	/* Switch the CPU to 240 MHz.  Our 2nd-stage bootloader does NO clock setup,
-	   so it leaves the CPU on the ROM default: SYSTEM_SYSCLK_CONF SOC_CLK_SEL=0
-	   (XTAL) with PRE_DIV_CNT=1, i.e. 40/2 = 20 MHz.  The GNARL runtime hard-
-	   assumes 240 MHz (s-bbpara Clock_Frequency) for its timer/alarm maths, so at
-	   20 MHz CCOUNT-driven alarms fire ~12x late (short Ada delays overshoot
-	   wildly; ACATS/profile-test timing checks fail).  The 480 MHz BBPLL is
-	   already enabled by the ROM (it clocks the 80 MHz flash MSPI), so we only
-	   need to (a) set CPUPERIOD_SEL=2 + PLL_FREQ_SEL=480 in CPU_PER_CONF, then
-	   (b) point SYSCLK_CONF at the PLL (SOC_CLK_SEL=1, PRE_DIV_CNT=0) -> 480/2 =
-	   240 MHz.  Flash MSPI keeps its own 80 MHz clock (unaffected by the CPU
-	   source).  Done here from IRAM, before the IROM jump, so any clock transient
-	   does not disturb execution. */
-	movi	a2, 0x600c0010		/* SYSTEM_CPU_PER_CONF_REG */
-	l32i	a3, a2, 0
-	movi	a4, 0xfffffff8		/* clear CPUPERIOD_SEL[1:0] + PLL_FREQ_SEL[2] */
-	and	a3, a3, a4
-	movi	a4, 0x6			/* PLL_FREQ_SEL=1 (480 MHz) | CPUPERIOD_SEL=2 */
-	or	a3, a3, a4
-	s32i	a3, a2, 0
-	memw
-	movi	a2, 0x600c0060		/* SYSTEM_SYSCLK_CONF_REG */
-	l32i	a3, a2, 0
-	movi	a4, 0xfffff000		/* clear PRE_DIV_CNT[9:0] + SOC_CLK_SEL[11:10] */
-	and	a3, a3, a4
-	movi	a4, 0x400		/* SOC_CLK_SEL=1 (PLL), PRE_DIV_CNT=0 */
-	or	a3, a3, a4
-	s32i	a3, a2, 0
-	memw
-	movi	a10, 240		/* tell the ROM the new freq (ets_delay_us) */
-	call4	ets_update_cpu_frequency
+	/* Bring the CPU to its target clock.  Our 2nd-stage bootloader does NO clock
+	   setup, so it leaves the CPU on the ROM default: SYSTEM_SYSCLK_CONF
+	   SOC_CLK_SEL=0 (XTAL) with PRE_DIV_CNT=1, i.e. 40/2 = 20 MHz.  The GNARL
+	   runtime hard-assumes 240 MHz (s-bbpara Clock_Frequency) for its timer/alarm
+	   maths, so at 20 MHz CCOUNT-driven alarms fire ~12x late (short Ada delays
+	   overshoot wildly; ACATS/profile-test timing checks fail).
+
+	   PLL bring-up, core voltage and the frequency switch all live in
+	   Bare_Glue.Cpu_Clock_Init (IRAM) rather than open-coded here, so one place
+	   owns the target frequency and the dbias tier / LDO-slave mask that have to
+	   track it.  Two ways this used to be wrong, both of which produced garbage
+	   on the first flash-XIP fetch and a double exception before any application
+	   code ran:
+	     - the BBPLL was never configured, on the assumption the ROM had brought
+	       it up for the 80 MHz flash MSPI (only true on some boards);
+	     - the switch to 240 MHz happened at whatever core dbias the ROM left,
+	       which under-volts a part that needs the 240 MHz tier.
+	   Called from IRAM before the IROM jump, so any clock transient cannot
+	   disturb execution. */
+	call4	cpu_clock_init
 	/* Enter start_c by JUMP, not call4: _start is raw asm with no ENTRY, so a
 	   `call4 start_c` would leave _start as a phantom windowed frame ABOVE
 	   start_c in the spill chain -- and when adainit's deep, window-wrapping
@@ -179,6 +179,12 @@ core1_start:
 	movi	a0, _vector_table
 	wsr.vecbase	a0
 	rsync
+	/* Clear stale break/watch state on this core too (see _start). */
+	movi	a0, 0
+	wsr.dbreakc0	a0
+	wsr.dbreakc1	a0
+	wsr.ibreakenable	a0
+	isync
 	movi	a0, 0x00040000		/* PS = WOE, kernel ring, INTLEVEL=0 */
 	wsr.ps	a0
 	rsync
@@ -209,9 +215,79 @@ core1_start:
 	.global	xt_unhandled_exception
 	.global	call_user_start
 _xt_panic:
+	movi	a3, 1
+	j	.Lpark_dump
 xt_unhandled_exception:
+	movi	a3, 2
+	j	.Lpark_dump
 call_user_start:
+	movi	a3, 3
+.Lpark_dump:
+	/* Breadcrumbs: faults under PS.INTLEVEL >= DEBUGLEVEL suppress
+	   IBREAK/DBREAK, so JTAG cannot trap them -- dump the exception
+	   state to RAM, then park.  First writer wins (magic word guards
+	   against the second core overwriting the primary evidence).
+	   a3 = entry marker (1 _xt_panic / 2 unhandled_exc / 3 user_start).
+	   a2/a3 are dead here (panic never returns). */
+	movi	a2, __gnat_panic_dump
+	l32i	a2, a2, 0
+	bnez	a2, 1f			/* already written: just park */
+	movi	a2, __gnat_panic_dump
+	s32i	a3, a2, 96		/* [24] entry marker */
+	rsr.exccause	a3
+	s32i	a3, a2, 4
+	rsr.excvaddr	a3
+	s32i	a3, a2, 8
+	rsr.epc1	a3
+	s32i	a3, a2, 12
+	rsr.depc	a3
+	s32i	a3, a2, 16
+	rsr.ps	a3
+	s32i	a3, a2, 20
+	rsr.excsave1	a3
+	s32i	a3, a2, 24
+	s32i	a0, a2, 28
+	s32i	a1, a2, 32
+	rsr.epc2	a3
+	s32i	a3, a2, 36
+	rsr.eps2	a3
+	s32i	a3, a2, 40
+	rsr.epc3	a3
+	s32i	a3, a2, 44
+	rsr.eps3	a3
+	s32i	a3, a2, 48
+	rsr.epc4	a3
+	s32i	a3, a2, 52
+	rsr.eps4	a3
+	s32i	a3, a2, 56
+	rsr.epc5	a3
+	s32i	a3, a2, 60
+	rsr.eps5	a3
+	s32i	a3, a2, 64
+	rsr.epc6	a3
+	s32i	a3, a2, 68
+	rsr.eps6	a3
+	s32i	a3, a2, 72
+	rsr.epc7	a3
+	s32i	a3, a2, 76
+	rsr.eps7	a3
+	s32i	a3, a2, 80
+	rsr.windowbase	a3
+	s32i	a3, a2, 84
+	rsr.windowstart	a3
+	s32i	a3, a2, 88
+	rsr.prid	a3
+	s32i	a3, a2, 92
+	movi	a3, 0x50414E43		/* "PANC": mark valid, first wins */
+	s32i	a3, a2, 0
 1:	j	1b
+
+	.pushsection .data
+	.align	4
+	.global	__gnat_panic_dump
+__gnat_panic_dump:
+	.space	100
+	.popsection
 
 	.align	4
 	.global	_frxt_int_enter

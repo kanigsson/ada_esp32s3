@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shared IDF-free build for the bare ESP32-S3 examples.  No ESP-IDF / idf.py:
 # gprbuild the Ada against the pinned esp32s3_rts runtime, compile the shared
-# bare-boot (bare_glue.c + bare_boot.adb) + the example's own glue.c + the
+# bare-boot (boot/bare_glue.adb + bare_boot.adb) + the example's own optional glue.c + the
 # from-source Xtensa support (vendor/), link with the vendored linker scripts,
 # package with our own Ada elf2image (../elf2image).
 #
@@ -107,13 +107,18 @@ if [ "$(cat "$PROF_STAMP" 2>/dev/null)" != "$PROF_NOW" ]; then
 fi
 echo "$PROF_NOW" > "$PROF_STAMP"
 
-# Recoverable stack-overflow -> catchable Storage_Error.  FULL profile only: the
-# raise needs ZCX + GNARL's __gnat_stack_overflow_raise, and only full's s-taprop
-# Enter_Task arms the watchpoint.  When on, bare_glue.c gets the arming hook
-# (-DRECOVER_STACK_OVF) and stack_overflow.S (the xt_debugexception override that
-# turns the stack-limit watchpoint into the raise) is compiled + linked.
+# Recoverable stack-overflow -> catchable Storage_Error (full + embedded: both
+# propagate exceptions via ZCX, and both runtimes' Enter_Task/Initialize arm the
+# stack-limit watchpoint through the weak __gnat_arm_stack_watchpoint hook).
+# When on, stack_overflow.S (the xt_debugexception override that turns the
+# watchpoint's debug exception into the Storage_Error raise) is compiled and
+# linked.  light-tasking stays detection-only: the watchpoint still arms, but a
+# trip parks in the panic breadcrumb dump rather than raising.  SO_OFF=1
+# disables the raise (any profile).
 SO_DEF=""; SO_OBJ=""
-if [ "$PROF_NOW" = "full" ] && [ -z "${SO_OFF:-}" ]; then SO_DEF="-DRECOVER_STACK_OVF"; fi
+case "$PROF_NOW" in
+    full|embedded) [ -z "${SO_OFF:-}" ] && SO_DEF="-DRECOVER_STACK_OVF" ;;
+esac
 
 # Reusable Ada libraries (libs/*/) on GPR_PROJECT_PATH so any app can `with` them by
 # name (e.g. `with "esp32s3_hal.gpr"`).  build_ada.sh inherits this and prepends the
@@ -155,9 +160,11 @@ OBJ="$EX/.noidf"; mkdir -p "$OBJ"
 # stack with NO DRAM cost (the DRAM ada_env_stack array is then not emitted).  Safe at
 # boot: the 2nd-stage bootloader maps PSRAM BEFORE start.S sets SP=__stack_end.  The
 # default (unset) keeps the env stack in the DRAM ada_env_stack array, unchanged.
-ENV_STACK_GLUE_DEF=""
+# ENV_STACK_RESERVE = bytes the linker reserves for ada_env_stack in DRAM .bss
+# (vendor/sections.ld); 0 when ENV_STACK_PSRAM places the stack in PSRAM instead.
 STACK_START_SYM="ada_env_stack"
 STACK_END_SYM="ada_env_stack+$ENV_STACK_SIZE"
+ENV_STACK_RESERVE="$ENV_STACK_SIZE"
 PSRAM_HEAP_SIZE="${BOARD_PSRAM_SIZE:-0}"
 if [ "${ENV_STACK_PSRAM:-0}" != 0 ]; then
     [ "${BOARD_PSRAM_SIZE:-0}" -gt 0 ] \
@@ -169,13 +176,15 @@ if [ "${ENV_STACK_PSRAM:-0}" != 0 ]; then
     STACK_BOT=$(( STACK_TOP - ENV_STACK_SIZE ))
     STACK_START_SYM=$(printf '0x%x' "$STACK_BOT")
     STACK_END_SYM=$(printf '0x%x' "$STACK_TOP")
+    ENV_STACK_RESERVE=0                                 # no DRAM reservation
     PSRAM_HEAP_SIZE=$(( BOARD_PSRAM_SIZE - ENV_STACK_SIZE ))
-    ENV_STACK_GLUE_DEF="-DENV_STACK_PSRAM"
     echo "[bare]      env stack -> PSRAM top ($ENV_STACK_SIZE B @ $STACK_START_SYM..$STACK_END_SYM); PSRAM heap -> $PSRAM_HEAP_SIZE B"
 fi
 
-$GCC $CFLAGS -DADA_MAIN="$ADA_MAIN" -DENV_STACK_SIZE="$ENV_STACK_SIZE" $ENV_STACK_GLUE_DEF $SO_DEF -c "$BARE/bare_glue.c" -o "$OBJ/bare_glue.o"
-$GCC $CFLAGS -c "$BARE/bare_log.c" -o "$OBJ/bare_log.o"   # ESP32S3.Log shim (hal_log_*)
+# (bare_glue.c removed: the IDF-free dual-core boot is now pure Ada, boot/bare_glue.adb,
+#  compiled below with bare_boot.gpr.  The Ada main is reached via the ada_env_main
+#  --defsym at link; the env/core1 stacks are reserved by vendor/sections.ld.)
+# (bare_log.c removed: bare_crt.adb now calls esp_rom_printf directly, in Ada.)
 # Per-example C glue is optional (examples that log via ESP32S3.Log need none).
 GLUE_OBJ=""
 if [ -f "$EX/glue.c" ]; then
@@ -188,7 +197,8 @@ fi
 ( cd "$BARE/boot" && GPR_PROJECT_PATH="$REPO/crates/esp32s3_rts" \
     gprbuild -c -p -q -P bare_boot.gpr )
 cp "$BARE/boot/obj/bare_boot.o" "$OBJ/bare_boot.o"
-$GCC $CFLAGS         -c "$BARE/app_desc.c"  -o "$OBJ/app_desc.o"
+cp "$BARE/boot/obj/bare_glue.o" "$OBJ/bare_glue.o"   # the pure-Ada bare boot glue
+cp "$BARE/boot/obj/app_desc.o"  "$OBJ/app_desc.o"    # the pure-Ada app-image descriptor
 $GCC $CFLAGS $XINC   -c "$BARE/start.S"     -o "$OBJ/start.o"
 $GCC $CFLAGS $XINC   -c "$BARE/highint5.S"  -o "$OBJ/highint5.o"
 if [ -n "$SO_DEF" ]; then          # full: recoverable stack-overflow override
@@ -229,11 +239,25 @@ if [ -n "$HEAP_SIZE" ]; then
     echo "[bare]      + heap ($HEAP_SIZE B) + Ada freestanding libc + allocator (embedded/full profile)"
     #  Freestanding libc AND the malloc/free allocator are now Ada (boot/bare_*.adb
     #  + tlsf_core), compiled above by bare_boot.gpr; linked only for heap profiles.
-    cp "$BARE/boot/obj/bare_mem.o"  "$OBJ/bare_mem.o"
-    cp "$BARE/boot/obj/bare_crt.o"  "$OBJ/bare_crt.o"
-    cp "$BARE/boot/obj/tlsf_core.o" "$OBJ/tlsf_core.o"
-    cp "$BARE/boot/obj/bare_heap.o" "$OBJ/bare_heap.o"
-    LIB_OBJS=("$OBJ/bare_heap.o" "$OBJ/tlsf_core.o" "$OBJ/bare_mem.o" "$OBJ/bare_crt.o")
+    cp "$BARE/boot/obj/bare_mem.o"   "$OBJ/bare_mem.o"
+    cp "$BARE/boot/obj/bare_crt.o"   "$OBJ/bare_crt.o"
+    cp "$BARE/boot/obj/tlsf_core.o"  "$OBJ/tlsf_core.o"
+    cp "$BARE/boot/obj/tlsf_math.o"  "$OBJ/tlsf_math.o"    #  tlsf_core's size-class math
+    cp "$BARE/boot/obj/heap_guard.o" "$OBJ/heap_guard.o"   #  bare_heap's calloc/malloc guards
+    cp "$BARE/boot/obj/bare_heap.o"  "$OBJ/bare_heap.o"
+    LIB_OBJS=("$OBJ/bare_heap.o" "$OBJ/tlsf_core.o" "$OBJ/tlsf_math.o" \
+              "$OBJ/heap_guard.o" "$OBJ/bare_mem.o" "$OBJ/bare_crt.o")
+fi
+
+# A non-heap (light-tasking) example can still need the freestanding Ada mem*
+# (e.g. libgcc pulls memset, which the light-tasking runtime does not provide).
+# NEED_BARE_MEM=1 links the shared Bare_Mem (boot/bare_mem.adb) WITHOUT the heap /
+# allocator or bare_crt (bare_crt drags in __register_frame, absent in light).
+# Its weak memcpy yields to the runtime's; memset/memcmp/memmove fill the gap.
+if [ -z "$HEAP_SIZE" ] && [ "${NEED_BARE_MEM:-0}" != 0 ]; then
+    cp "$BARE/boot/obj/bare_mem.o" "$OBJ/bare_mem.o"   # compiled above by bare_boot.gpr
+    LIB_OBJS=("$OBJ/bare_mem.o")
+    echo "[bare]      + shared Ada Bare_Mem (freestanding mem* for a non-heap example)"
 fi
 
 # Example-provided extra link inputs (esp32s3_psram: the vendored IDF
@@ -249,6 +273,8 @@ echo "[bare] 3/4  link -> app.elf"
 $GCC -nostdlib -no-pie \
     -T "$VENDOR/memory.ld" -T "$VENDOR/sections.ld" -T "$VENDOR/rom_syms.ld" $EXTRA_LD_ARGS \
     -Wl,-e,_start -Wl,-Map="$EX/app.map" \
+    -Wl,--defsym=ada_env_main=$ADA_MAIN \
+    -Wl,--defsym=__env_stack_size=$ENV_STACK_RESERVE \
     -Wl,--defsym=__stack_start=$STACK_START_SYM \
     -Wl,--defsym=__stack_end=$STACK_END_SYM \
     -Wl,--defsym=__core1_stack_end=core1_stack+8192 \
@@ -256,7 +282,7 @@ $GCC -nostdlib -no-pie \
     -Wl,--defsym=__heap_end=_bare_heap_top \
     $BHEAP_DEFSYM \
     -o "$EX/app.elf" \
-    "$EX/obj/app_main.o" "$OBJ/bare_glue.o" "$OBJ/bare_log.o" $GLUE_OBJ "$OBJ/bare_boot.o" "$OBJ/app_desc.o" \
+    "$EX/obj/app_main.o" "$OBJ/bare_glue.o" $GLUE_OBJ "$OBJ/bare_boot.o" "$OBJ/app_desc.o" \
     "$OBJ/start.o" "$OBJ/highint5.o" $SO_OBJ "${LIB_OBJS[@]}" $EXTRA_OBJS \
     "$OBJ/xtensa_context.o" "$OBJ/xtensa_vectors.o" \
     "$OBJ/xtensa_intr_asm.o" "$OBJ/xtensa_intr.o" \

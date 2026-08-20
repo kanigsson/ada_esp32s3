@@ -14,8 +14,7 @@ package body ESP32S3.Block_Dev.SD_SPI_Source is
       B  : ESP32S3.SD_SPI.Block;
       St : ESP32S3.SD_SPI.Status;
    begin
-      ESP32S3.SD_SPI.Read_Block
-        (C.all, ESP32S3.SD_SPI.Block_Address (LBA), B, St);
+      ESP32S3.SD_SPI.Read_Block (C.all, ESP32S3.SD_SPI.Block_Address (LBA), B, St);
       if St /= ESP32S3.SD_SPI.OK then
          raise Ada.IO_Exceptions.Device_Error with "SD read failed";
       end if;
@@ -43,11 +42,14 @@ package body ESP32S3.Block_Dev.SD_SPI_Source is
 
    function Make (C : not null access ESP32S3.SD_SPI.Card) return Device is
    begin
-      return (Ctx   => C.all'Address,
-              Read  => Do_Read'Access,
-              Write => Do_Write'Access,
-              Count => Do_Count'Access,
-              Erase => null);
+      return
+        (Ctx   => C.all'Address,
+         Read  => Do_Read'Access,
+         Write => Do_Write'Access,
+         Count => Do_Count'Access,
+         Erase => null,
+         Read_Run => null,
+         Write_Run => null);
    end Make;
 
 end ESP32S3.Block_Dev.SD_SPI_Source;

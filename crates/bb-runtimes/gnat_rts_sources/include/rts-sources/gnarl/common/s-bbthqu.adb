@@ -75,6 +75,102 @@ package body System.BB.Threads.Queues is
    --  Enter_Kernel only masks local interrupts, so it cannot protect this
    --  shared queue against the other CPU.
 
+   -----------------------------
+   -- Ready_Queue_Well_Formed --
+   -----------------------------
+
+   function Ready_Queue_Well_Formed
+     (CPU_Id : System.Multiprocessors.CPU) return Boolean
+   with Ghost;
+   --  Dev-only invariant of one CPU's ready queue: the .Next chain from
+   --  First_Thread_Table (CPU_Id) is acyclic and its Active_Priority is
+   --  non-increasing head-to-tail.  Guards the ready-queue splices against the
+   --  self-loop / mis-order corruption class (idle.Next := idle from a
+   --  mid-splice preemption).  Ghost + pragma Assert: compiled out on the
+   --  board (no -gnata), active on host/dev builds.
+
+   function Ready_Queue_Well_Formed
+     (CPU_Id : System.Multiprocessors.CPU) return Boolean
+   is
+      Slow : Thread_Id := First_Thread_Table (CPU_Id);
+      Fast : Thread_Id := First_Thread_Table (CPU_Id);
+   begin
+      --  Floyd tortoise/hare: if Fast overtakes Slow the chain has a cycle.
+      while Fast /= Null_Thread_Id
+        and then Fast.Next /= Null_Thread_Id
+      loop
+         Slow := Slow.Next;
+         Fast := Fast.Next.Next;
+         if Slow = Fast then
+            return False;
+         end if;
+      end loop;
+
+      --  Acyclic here, so this second walk terminates: priority must not rise.
+      declare
+         Cur : Thread_Id := First_Thread_Table (CPU_Id);
+      begin
+         while Cur /= Null_Thread_Id
+           and then Cur.Next /= Null_Thread_Id
+         loop
+            if Cur.Active_Priority < Cur.Next.Active_Priority then
+               return False;
+            end if;
+            Cur := Cur.Next;
+         end loop;
+      end;
+
+      return True;
+   end Ready_Queue_Well_Formed;
+
+   ------------------------------
+   -- Alarm_Queue_Well_Formed --
+   ------------------------------
+
+   function Alarm_Queue_Well_Formed
+     (CPU_Id : System.Multiprocessors.CPU) return Boolean
+   with Ghost;
+   --  Dev-only invariant of one CPU's alarm queue (the Next_Alarm chain from
+   --  Alarms_Table (CPU_Id)): acyclic, and Alarm_Time non-decreasing head to
+   --  tail (head is the soonest).  The alarm queue is a second intrusive
+   --  ordered list -- a self-loop or mis-order here silently loses or fires
+   --  timers spuriously, the hardest class to debug.  Same Ghost + pragma
+   --  Assert gating as Ready_Queue_Well_Formed.
+
+   function Alarm_Queue_Well_Formed
+     (CPU_Id : System.Multiprocessors.CPU) return Boolean
+   is
+      Slow : Thread_Id := Alarms_Table (CPU_Id);
+      Fast : Thread_Id := Alarms_Table (CPU_Id);
+   begin
+      --  Floyd tortoise/hare over Next_Alarm: catch a cycle.
+      while Fast /= Null_Thread_Id
+        and then Fast.Next_Alarm /= Null_Thread_Id
+      loop
+         Slow := Slow.Next_Alarm;
+         Fast := Fast.Next_Alarm.Next_Alarm;
+         if Slow = Fast then
+            return False;
+         end if;
+      end loop;
+
+      --  Acyclic here, so this walk terminates: Alarm_Time must not decrease.
+      declare
+         Cur : Thread_Id := Alarms_Table (CPU_Id);
+      begin
+         while Cur /= Null_Thread_Id
+           and then Cur.Next_Alarm /= Null_Thread_Id
+         loop
+            if Cur.Next_Alarm.Alarm_Time < Cur.Alarm_Time then
+               return False;
+            end if;
+            Cur := Cur.Next_Alarm;
+         end loop;
+      end;
+
+      return True;
+   end Alarm_Queue_Well_Formed;
+
    ---------------------
    -- Change_Priority --
    ---------------------
@@ -182,24 +278,51 @@ package body System.BB.Threads.Queues is
          --  THREAD is the highest priority thread, so put it in the front of
          --  the queue.
 
-         Thread.Next := Head;
+         --  Skip when THREAD is already the head: a removal defeated by a
+         --  mid-operation preemption could leave Head = Thread, and then
+         --  Thread.Next := Head would self-loop (defence in depth, matching
+         --  the re-insert guard below).
+         if Head /= Thread then
+            Thread.Next := Head;
+         end if;
          Head := Thread;
       else
 
-         --  Search the right place in the queue.
+         --  Search the right place in the queue.  Also stop if we reach
+         --  THREAD itself.  The removal above normally unlinks THREAD, so this
+         --  never matches -- it is a belt-and-suspenders guard against an
+         --  interrupt preempting this operation mid-requeue and leaving THREAD
+         --  still linked: splicing it in after its own predecessor would set
+         --  THREAD.Next := THREAD, a one-node cycle that wedges the scheduler.
 
          Prev_Pointer := Head;
          while Prev_Pointer.Next /= Null_Thread_Id
+           and then Prev_Pointer.Next /= Thread
            and then Priority < Prev_Pointer.Next.Active_Priority
          loop
             Prev_Pointer := Prev_Pointer.Next;
          end loop;
+
+         --  If THREAD is still linked here, unlink it before re-splicing
+         --  (mirrors Insert's already-in-queue handling), then walk on to its
+         --  correct place.
+
+         if Prev_Pointer.Next = Thread then
+            Prev_Pointer.Next := Thread.Next;
+            while Prev_Pointer.Next /= Null_Thread_Id
+              and then Priority < Prev_Pointer.Next.Active_Priority
+            loop
+               Prev_Pointer := Prev_Pointer.Next;
+            end loop;
+         end if;
 
          Thread.Next := Prev_Pointer.Next;
          Prev_Pointer.Next := Thread;
       end if;
 
       First_Thread_Table (CPU_Id) := Head;
+
+      pragma Assert (Ready_Queue_Well_Formed (CPU_Id));
    end Change_Priority;
 
    ---------------------------
@@ -245,6 +368,8 @@ package body System.BB.Threads.Queues is
 
       First_Thread_Table (CPU_Id) := Thread.Next;
       Thread.Next := Null_Thread_Id;
+
+      pragma Assert (Ready_Queue_Well_Formed (CPU_Id));
    end Extract;
 
    ------------------
@@ -372,6 +497,8 @@ package body System.BB.Threads.Queues is
          Thread.Next := Aux_Pointer.Next;
          Aux_Pointer.Next := Thread;
       end if;
+
+      pragma Assert (Ready_Queue_Well_Formed (CPU_Id));
    end Insert;
 
    ------------------
@@ -422,6 +549,8 @@ package body System.BB.Threads.Queues is
 
          Is_First := False;
       end if;
+
+      pragma Assert (Alarm_Queue_Well_Formed (CPU_Id));
    end Insert_Alarm;
 
    --------------------
@@ -466,6 +595,8 @@ package body System.BB.Threads.Queues is
       end loop;
 
       --  Note: the caller (BB.Time.Alarm_Handler) must set the next alarm
+
+      pragma Assert (Alarm_Queue_Well_Formed (CPU_Id));
    end Wakeup_Expired_Alarms;
 
    ------------------
@@ -506,6 +637,10 @@ package body System.BB.Threads.Queues is
       Thread.Next_Alarm := Null_Thread_Id;
       Thread.State      := Runnable;
 
+      --  Alarm queue is now consistent (Thread unlinked); check before the
+      --  ready-queue Insert, which has its own Ready_Queue_Well_Formed assert.
+      pragma Assert (Alarm_Queue_Well_Formed (CPU_Id));
+
       Insert (Thread);
    end Cancel_Alarm;
 
@@ -523,8 +658,32 @@ package body System.BB.Threads.Queues is
          Cross_Cancel_Count (C) := Cross_Cancel_Count (C) + 1;
          Cross_Cancel (C, Cross_Cancel_Count (C)) := Thread;
       end if;
+      pragma Assert (Cross_Cancel_Count (C) <= Cross_Cancel_Max);
       Unlock (Cross_Cancel_Lock);
    end Request_Cross_Cancel;
+
+   ------------------
+   -- Cross_Wakeup --
+   ------------------
+
+   function Cross_Wakeup (Thread : Thread_Id) return Boolean is
+      CPU_Id : constant CPU := Get_CPU (Thread);
+   begin
+      if CPU_Id = Current_CPU
+        or else Running_Thread_Table (CPU_Id) = Null_Thread_Id
+      then
+         --  Local (or the target CPU has not started yet, i.e. elaboration,
+         --  where only this CPU executes): the caller wakes it directly.
+         return False;
+      end if;
+
+      --  Delegate: the target CPU's Poke handler (Run_Cross_Cancel) performs
+      --  the wakeup by state on its own core, under its own kernel section.
+      --  Nothing of Thread's descriptor is touched from this core.
+      Request_Cross_Cancel (Thread);
+      Poke_CPU (CPU_Id);
+      return True;
+   end Cross_Wakeup;
 
    ----------------------
    -- Run_Cross_Cancel --
@@ -542,6 +701,8 @@ package body System.BB.Threads.Queues is
       --  CPU's ready/alarm queues (already under the kernel lock), never
       --  Cross_Cancel_Lock, so there is no nested-lock hazard.
       Lock (Cross_Cancel_Lock);
+
+      pragma Assert (Cross_Cancel_Count (CPU_Id) <= Cross_Cancel_Max);
 
       for I in 1 .. Cross_Cancel_Count (CPU_Id) loop
          T := Cross_Cancel (CPU_Id, I);
@@ -601,12 +762,25 @@ package body System.BB.Threads.Queues is
             Aux_Pointer := Aux_Pointer.Next;
          end loop;
 
-         --  Insert the thread after the Aux_Pointer
+         --  Insert the thread after the Aux_Pointer -- but not after itself:
+         --  skip if THREAD is already there, else the splice self-loops
+         --  (defence in depth, as in Change_Priority's re-insert).
 
-         Thread.Next := Aux_Pointer.Next;
-         Aux_Pointer.Next := Thread;
+         if Aux_Pointer.Next /= Thread then
+            Thread.Next := Aux_Pointer.Next;
+            Aux_Pointer.Next := Thread;
+         end if;
       end if;
+
+      pragma Assert (Ready_Queue_Well_Formed (CPU_Id));
    end Yield;
+
+   --  Upper bound on ready-queue length used to keep the Ghost queue walks
+   --  below from looping forever if the .Next chain is ever corrupt (cyclic).
+   --  Far above any realistic ready-thread count on this target; a walk that
+   --  reaches it treats the queue as malformed so the -gnata contract fails
+   --  cleanly instead of hanging.
+   Max_Ready_Nodes : constant := 1024;
 
    ------------------
    -- Queue_Length --
@@ -617,7 +791,7 @@ package body System.BB.Threads.Queues is
       T   : Thread_Id := First_Thread_Table (Current_CPU);
 
    begin
-      while T /= null loop
+      while T /= null and then Res <= Max_Ready_Nodes loop
          Res := Res + 1;
          T := T.Next;
       end loop;
@@ -630,8 +804,9 @@ package body System.BB.Threads.Queues is
    -------------------
 
    function Queue_Ordered return Boolean is
-      T : Thread_Id := First_Thread_Table (Current_CPU);
-      N : Thread_Id;
+      T     : Thread_Id := First_Thread_Table (Current_CPU);
+      N     : Thread_Id;
+      Guard : Natural   := 0;
 
    begin
       if T = Null_Thread_Id then
@@ -647,6 +822,13 @@ package body System.BB.Threads.Queues is
          end if;
 
          if T.Active_Priority < N.Active_Priority then
+            return False;
+         end if;
+
+         Guard := Guard + 1;
+         if Guard > Max_Ready_Nodes then
+            --  Cyclic or impossibly long chain -> treat as not ordered so a
+            --  -gnata contract fails cleanly rather than looping forever.
             return False;
          end if;
 

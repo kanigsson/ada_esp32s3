@@ -24,9 +24,23 @@ AR=xtensa-esp32-elf-ar
 # pack if the runtime dir is missing.  It is compiled below on the first build
 # (then cached), so it is toolchain-version-independent.  bb-runtimes is only
 # needed to *regenerate* the source pack (rare; after a runtime-source change).
-if [ ! -d "$RTS" ] && [ -f "$PACK" ]; then
-    echo "[esp32s3_rts] unpacking $PROFILE runtime source (compiles on first build)"
+#
+# Re-unpack when the materialized runtime came from a DIFFERENT pack than the one
+# committed now: after a runtime-source change the pack is regenerated, but an
+# existing checkout's cached runtime dir is never refreshed (the old check only
+# unpacked when the dir was MISSING) -- so it keeps a stale runtime and link-
+# fails on a newly-added symbol (e.g. __esp32s3_install_console_hook) even though
+# the committed pack already has it.  A pack-checksum stamp makes an UNCHANGED
+# pack a no-op, so only a real pack change pays the re-unpack + recompile.
+PACK_ID=""
+[ -f "$PACK" ] && PACK_ID=$(sha256sum "$PACK" 2>/dev/null | cut -c1-16)
+STAMP="$RTS/.pack-id"
+if [ -f "$PACK" ] \
+   && { [ ! -d "$RTS" ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$PACK_ID" ]; }; then
+    echo "[esp32s3_rts] (re)unpacking $PROFILE runtime source (compiles on first build)"
+    rm -rf "$RTS"
     mkdir -p "$RTS" && tar --zstd -xf "$PACK" -C "$RTS"
+    echo "$PACK_ID" > "$STAMP"
 fi
 if [ ! -d "$RTS" ] && [ ! -f "$BBRT/build_rts.py" ]; then
     echo "[esp32s3_rts] ERROR: no source pack ($PACK) and bb-runtimes is absent." >&2
@@ -242,6 +256,28 @@ if [ ! -d "$RTS" ]; then
         patch -p1 -d "$RTS" \
             < "$HERE/full_overlay/patches/05-priority-d23-fifo.patch"
         echo "[gen_runtime] D.2.3 priority (CXD2001/CXD2003/CXD4005/CXD4009): applied"
+
+        # Library-level protected objects WITHOUT entries: the full profile
+        # enables finalization, so the compiler emits calls to
+        # System.Tasking.Protected_Objects.Finalize_Protection -- which the
+        # restricted bareboard s-taprob does not declare (POs WITH entries
+        # already have Finalize in s-tpoben).  Add the declaration and a
+        # no-op body: the bareboard Protection holds no dynamic resources.
+        patch -p1 -d "$RTS" \
+            < "$HERE/full_overlay/patches/06-s-taprob-finalize-protection.patch"
+        echo "[gen_runtime] s-taprob Finalize_Protection: applied"
+
+        # Elaboration-order idle repair: the binder's Runtime_Initialize calls
+        # Tasking.Initialize BEFORE any library-unit elaboration (full-runtime
+        # exceptions need the task layer that early), so s-taprop's later body
+        # elaboration default-initialises Idle_Tasks and wipes the boot CPU's
+        # already-built idle ATCB (LL.Thread back to null; the first interrupt
+        # handler's ceiling lock then dereferences it).  Elaborate_Body orders
+        # the Ada graph; Repair_Idle_After_Elaboration (called from s-tasini's
+        # elaboration, the first point after s-taprop's) rebuilds the idle.
+        patch -p1 -d "$RTS" \
+            < "$HERE/full_overlay/patches/07-s-taprop-elab-order-idle-repair.patch"
+        echo "[gen_runtime] s-taprop elab-order idle repair: applied"
 
         # Rendezvous priority INHERITANCE (Boost_Priority) must use the caller's
         # BASE priority, not Get_Priority (the raw BB active priority).  This port

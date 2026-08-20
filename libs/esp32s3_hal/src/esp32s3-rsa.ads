@@ -9,6 +9,7 @@ with Interfaces;
 --  Operands are little-endian arrays of 32-bit words, all the same length N
 --  (1 .. 128 words = 32 .. 4096 bit).  M must be odd (true of every RSA modulus).
 --  Lock-free and ZFP-safe: a sequence of register accesses, no tasking, no heap.
+
 package ESP32S3.RSA is
 
    type Word is new Interfaces.Unsigned_32;
@@ -18,28 +19,25 @@ package ESP32S3.RSA is
    --  (N = M'Length words); compute it on the host or with a bignum helper.  Ok is
    --  False if the accelerator did not become ready / finish within a bounded wait
    --  (a hardware fault) -- Z is then meaningless.
-   procedure Mod_Exp (X, Y, M, R2 : Word_Array;
-                      Z  : out Word_Array;
-                      Ok : out Boolean)
-     with Pre  => M'Length in 1 .. 128
-                  and then X'Length = M'Length and then Y'Length = M'Length
-                  and then R2'Length = M'Length and then Z'Length = M'Length,
-          --  Result *shape* only: Z is fully written and modulus-sized.  The
-          --  numeric correctness of the exponentiation is silicon (the body is
-          --  SPARK_Mode => Off), so it is not -- and cannot be -- proved here.
-          Post => Z'Length = M'Length;
+   procedure Mod_Exp (X, Y, M, R2 : Word_Array; Z : out Word_Array; Ok : out Boolean)
+   with
+     Pre =>
+       M'Length in 1 .. 128
+       and then X'Length = M'Length
+       and then Y'Length = M'Length
+       and then R2'Length = M'Length
+       and then Z'Length = M'Length;
 
    --  As above, but compute the Montgomery constant R^2 mod M in software
    --  (shift / compare / subtract -- no multiply, the hardware does that), so it
    --  works on any modulus, e.g. an X.509 certificate's, with no host-precomputed
    --  constant.  M must be odd.
-   procedure Mod_Exp (X, Y, M : Word_Array;
-                      Z  : out Word_Array;
-                      Ok : out Boolean)
-     with Pre  => M'Length in 1 .. 128
-                  and then X'Length = M'Length and then Y'Length = M'Length
-                  and then Z'Length = M'Length,
-          --  Result *shape* only (see the R2 overload above).
-          Post => Z'Length = M'Length;
+   procedure Mod_Exp (X, Y, M : Word_Array; Z : out Word_Array; Ok : out Boolean)
+   with
+     Pre =>
+       M'Length in 1 .. 128
+       and then X'Length = M'Length
+       and then Y'Length = M'Length
+       and then Z'Length = M'Length;
 
 end ESP32S3.RSA;

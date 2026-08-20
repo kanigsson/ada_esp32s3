@@ -27,13 +27,34 @@ time of writing.
   this project's runtime is ported from.
   \url{https://github.com/AdaCore/bb-runtimes}. The ESP32-S3 board lives in the
   fork \url{https://github.com/rowsail/bb-runtimes} (branch
-  \texttt{xtensa-esp32s3-port}).
+  \texttt{xtensa-esp32s3-port}). The GNARL bare-board port it grows from was
+  initially developed by the Real-Time Systems Group at the Technical University
+  of Madrid (the Open Ravenscar Kernel).
+\item \textbf{TLSF} -- M.~Masmano, I.~Ripoll, A.~Crespo and J.~Real, ``TLSF: A New
+  Dynamic Memory Allocator for Real-Time Systems'' (ECRTS~2004) -- the design the
+  Ada heap implements (Chapter~\ref{ch:heap}). \url{http://www.gii.upv.es/tlsf/}.
 \item \textbf{\texttt{svd2ada}} -- generates the typed register packages from an
   SVD. \url{https://github.com/AdaCore/svd2ada}.
-\item \textbf{Alire} -- the Ada package manager that supplies the toolchain.
-  \url{https://alire.ada.dev}.
-\item \textbf{GNAT GPL / GNAT Pro documentation} -- for \texttt{pragma
-  Restrictions}, the bareboard runtime structure, and \texttt{gprbuild}.
+\item \textbf{Alire} -- the Ada package manager that supplies the toolchain,
+  created by Alejandro R. Mosteo with the Alire community of contributors (and
+  AdaCore support); the \texttt{alr} tool is GPL-3.0. \url{https://alire.ada.dev}.
+\item \textbf{GCC and GNAT} -- the toolchain that compiles every line of Ada in
+  this book. \emph{GCC}, the GNU Compiler Collection, is the work of Richard
+  Stallman and the GNU Project / Free Software Foundation and its many
+  contributors (GPL-3.0 with the GCC Runtime Library Exception). \emph{GNAT}, its
+  Ada front-end and run-time library (GNARL/GNULL), was originally developed by the
+  GNAT team at New York University -- Robert Dewar, Edmond Schonberg and colleagues
+  -- and is now maintained by AdaCore. Without them none of this exists.
+  \url{https://gcc.gnu.org} and \url{https://www.adacore.com}. The GNAT GPL / GNAT
+  Pro documentation covers \texttt{pragma Restrictions}, the bare-board runtime
+  structure, and \texttt{gprbuild}.
+\item \textbf{OpenOCD and GDB} -- the on-chip debugging tools \texttt{./x debug}
+  drives. \emph{OpenOCD}, the Open On-Chip Debugger (created by Dominic Rath and
+  maintained by its community; GPL-2.0-or-later), provides the JTAG bridge, here
+  via Espressif's Xtensa fork \url{https://github.com/espressif/openocd-esp32}.
+  \emph{GDB}, the GNU Debugger (GNU Project / FSF, GPL-3.0), drives it through
+  Espressif's Xtensa build \texttt{xtensa-esp-elf-gdb}. \url{https://openocd.org}
+  and \url{https://www.gnu.org/software/gdb}.
 \end{itemize}
 
 \section{The silicon}
@@ -49,6 +70,37 @@ time of writing.
 \item \textbf{Xtensa Instruction Set Architecture (LX7)} and the
   \emph{Windowed Register Option} -- background for the context-switch and boot
   chapters (Cadence/Tensilica documentation).
+\item \textbf{ESP-IDF} -- Espressif's IoT Development Framework. This project uses
+  no IDF at run time, but its memory map and linker scripts, the mask-ROM function
+  addresses, and the boot/clock/watchdog sequence are transcribed or adapted from
+  ESP-IDF~v5.4.4. Apache-2.0, \textcopyright~Espressif Systems.
+  \url{https://github.com/espressif/esp-idf}.
+\item \textbf{Tensilica/Cadence Xtensa headers} -- the vendored
+  \texttt{xtensa/config/*.h}, HAL, \texttt{xtruntime} and \texttt{coreasm} headers
+  the IDF-free build compiles against are Tensilica Inc.'s (MIT-style licence).
+\item \textbf{\texttt{esp\_simd} / \texttt{ada-esp32-s3-simd}} -- the Xtensa
+  PIE/SIMD kernels vendored as \texttt{ESP32S3.SIMD} (Chapter~\ref{ch:asm}):
+  Z.~Liu's \url{https://github.com/zliu43/esp_simd} and the Ada port
+  \url{https://github.com/rowsail/ada-esp32-s3-simd}.
+\end{itemize}
+
+\section{Cryptography and TLS}
+
+\begin{itemize}
+\item \textbf{SPARKNaCl} -- Roderick Chapman's SPARK\,2014 port of TweetNaCl,
+  formally proved free of run-time errors. It supplies the public-key, hashing and
+  HMAC/HKDF primitives the pure-Ada TLS client stands on (X25519, the SHA family,
+  Ed25519); the entire HTTPS chapter (Chapter~\ref{ch:tls}) rests on it. BSD-3-Clause
+  (\textcopyright~2021 Protean Code Limited), vendored under \texttt{crates/sparknacl}.
+  \url{https://github.com/rod-chapman/SPARKNaCl}. \emph{Our thanks to Rod Chapman and
+  the SPARKNaCl project.}
+\item \textbf{NaCl / TweetNaCl} -- the originals SPARKNaCl follows: Daniel~J.
+  Bernstein, Tanja Lange, Peter Schwabe and colleagues' compact, misuse-resistant
+  cryptography library. \url{https://nacl.cr.yp.to} and
+  \url{https://tweetnacl.cr.yp.to}.
+\item \textbf{RFC 8446} -- \emph{The Transport Layer Security (TLS) Protocol Version
+  1.3}, the specification the TLS chapter implements.
+  \url{https://www.rfc-editor.org/rfc/rfc8446}.
 \end{itemize}
 
 \section{Conformance and high-integrity Ada}

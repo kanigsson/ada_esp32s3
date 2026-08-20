@@ -32,6 +32,10 @@
 	.set	CTX_LEND,   32	/* LEND   > zero-overhead LOOP registers  */
 	.set	CTX_LCOUNT, 36	/* LCOUNT/                                 */
 	.set	CTX_KIND,   40	/* 0 = solicited, 1 = interrupt (Opt A)   */
+	.set	TD_BOTTOM,  64	/* Thread_Descriptor.Bottom_Of_Stack: the  */
+				/* context buffer (44) + ATCB + Base_CPU + */
+				/* Base_Priority + Active_Priority +       */
+				/* Top_Of_Stack (4 each; s-bbthre.ads)     */
 
 	/* XT_STK interrupt-frame offsets (xtensa_context.h; MUST match highint5.S). */
 	.set	XT_STK_PC,  4
@@ -52,7 +56,20 @@
 __gnat_context_switch:
 	entry	a1, 32
 
-	/* SPILL_ALL_WINDOWS (hardcoded 64-areg form). a0-a3 survive. */
+	/* Mask ALL interrupts (INTLEVEL 15) across the cooperative SPILL_ALL_WINDOWS
+	   below, capturing the running thread's PS in a5 (saved as CTX_PS).  The
+	   kernel calls this from a critical section at INTLEVEL < 5, so WITHOUT the
+	   mask the level-5 systimer tick could preempt the spill mid-rotation, run
+	   its own _xt_context_save / SPILL_ALL_WINDOWS on the transient WINDOWBASE/
+	   WINDOWSTART, and corrupt the window state -- a task then wedges forever in
+	   _WindowUnderflow8 / _xt_alloca_exc (the L3-refill-over-L2-TWAI freeze, via
+	   the cooperative-switch spill; the same class the interrupt-entry spill in
+	   _xt_context_save now also masks).  a5 survives the full-circle rotation
+	   (like a0-a3).  INTLEVEL stays 15 through .Lresume until the next thread's
+	   PS is restored. */
+	rsil	a5, 15
+
+	/* SPILL_ALL_WINDOWS (hardcoded 64-areg form). a0-a3 (and a5) survive. */
 	and	a12, a12, a12
 	rotw	3
 	and	a12, a12, a12
@@ -67,8 +84,7 @@ __gnat_context_switch:
 	l32i	a4, a2, 0		/* a4 = running context buffer */
 	s32i	a1, a4, CTX_SP
 	s32i	a0, a4, CTX_A0
-	rsr.ps	a5
-	s32i	a5, a4, CTX_PS
+	s32i	a5, a4, CTX_PS		/* a5 = the thread PS captured by rsil above */
 	rsr.sar	a5
 	s32i	a5, a4, CTX_SAR
 	rsr	a5, LBEG
@@ -167,6 +183,25 @@ __gnat_preempt_dispatch:
 	l32i	a7, a3, 0		/* a7 = next context buffer */
 	s32i	a7, a2, 0		/* Running_Thread_Table (CPU) := next */
 
+	/* Re-arm this core's stack-limit watchpoint (DBREAK1) for the
+	   INCOMING thread: watch a 64-byte line a redzone above its stack
+	   bottom, same policy (and constants) as the boot-time arming in
+	   bare_glue's __gnat_arm_stack_watchpoint.  Arming only at task
+	   start would leave the watchpoint on the LAST-STARTED task while
+	   any other task runs; re-arming here keeps it on the running one,
+	   on both the cooperative and the preemptive path.  a4/a5 are
+	   scratch this early in the resume. */
+	l32i	a4, a7, TD_BOTTOM
+	beqz	a4, .Lresume_nowatch	/* no recorded bounds: keep old watch */
+	addmi	a4, a4, 2048		/* + redzone (matches bare_glue) */
+	movi	a5, ~63
+	and	a4, a4, a5		/* align down to the 64-byte line */
+	wsr.dbreaka1	a4
+	movi	a5, 0x8000003F		/* store-break, 64-byte mask */
+	wsr.dbreakc1	a5
+	dsync
+.Lresume_nowatch:
+
 	l32i	a8, a7, CTX_CP
 	beqz	a8, .Lresume_nofp
 	lsi	f0,  a8, 0
@@ -259,14 +294,15 @@ __gnat_preempt_dispatch:
 
 	/* Atomic interrupt return (CXD8002).  A plain 'wsr.ps' here lowers INTLEVEL
 	   to the resumed thread's level (0) *before* a0/a1 are reloaded and before
-	   the 'rfe', opening a window in which a fresh level-5 tick preempts this
+	   the 'rfe', opening a window in which a fresh tick preempts this
 	   half-restored thread (a1 still = the XT_STK frame, not the thread SP).  The
 	   re-entrant save then detonates later in _xt_context_save's SPILL.  Mask all
 	   interrupts for the (few-insn) restore window with rsil, set EPS_5/EPC_5,
 	   and return with 'rfi 5' which restores PS<-EPS_5 + PC<-EPC_5 atomically --
-	   INTLEVEL stays high right up to the return.  (This path is entered at
-	   INTLEVEL 5 from highint5, 3 from the level-3 vector, or the kernel level
-	   from a cooperative switch; rsil makes it correct from all three.)
+	   INTLEVEL stays high right up to the return.  (EPS_5/EPC_5 are used purely
+	   as scratch for the atomic return -- nothing is routed at level 5.  This
+	   path is entered fully masked from the vector epilogues, or at the kernel
+	   level from a cooperative switch; the rsil makes it correct from all.)
 	   a0 is scratch (the WINDOWSTART fix above already clobbered it); a8 must
 	   NOT be touched -- _xt_context_restore has reloaded it as the thread's a8. */
 	rsil	a0, 15

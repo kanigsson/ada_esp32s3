@@ -1,4 +1,4 @@
-with System.Storage_Elements;  use System.Storage_Elements;
+with System.Storage_Elements; use System.Storage_Elements;
 
 package body Bare_Crt is
 
@@ -6,7 +6,8 @@ package body Bare_Crt is
 
    --  Byte (char) at an address (overlay; -gnatp, no checks).
    function Load (A : System.Address) return Storage_Element is
-      B : Storage_Element with Import, Address => A;
+      B : Storage_Element
+      with Import, Address => A;
    begin
       return B;
    end Load;
@@ -15,6 +16,10 @@ package body Bare_Crt is
    Ch_9  : constant Storage_Element := Character'Pos ('9');
    Ch_Sp : constant Storage_Element := Character'Pos (' ');
    Ch_HT : constant Storage_Element := Character'Pos (ASCII.HT);
+   Ch_LF : constant Storage_Element := Character'Pos (ASCII.LF);
+   Ch_VT : constant Storage_Element := Character'Pos (ASCII.VT);
+   Ch_FF : constant Storage_Element := Character'Pos (ASCII.FF);
+   Ch_CR : constant Storage_Element := Character'Pos (ASCII.CR);
 
    ------------
    -- Strlen --
@@ -57,9 +62,11 @@ package body Bare_Crt is
       V    : Integer := 0;
       C    : Storage_Element;
    begin
-      loop                                   --  skip leading blanks
+      loop
+         --  skip leading whitespace (C isspace: space, \t \n \v \f \r)
          C := Load (S + I);
-         exit when C /= Ch_Sp and then C /= Ch_HT;
+         exit when C /= Ch_Sp and then C /= Ch_HT and then C /= Ch_LF
+           and then C /= Ch_VT and then C /= Ch_FF and then C /= Ch_CR;
          I := I + 1;
       end loop;
       C := Load (S + I);                      --  optional sign
@@ -69,7 +76,8 @@ package body Bare_Crt is
       elsif C = Character'Pos ('+') then
          I := I + 1;
       end if;
-      loop                                    --  digits
+      loop
+         --  digits
          C := Load (S + I);
          exit when C < Ch_0 or else C > Ch_9;
          V := V * 10 + (Integer (C) - Integer (Ch_0));
@@ -92,23 +100,41 @@ package body Bare_Crt is
    -- Write --
    -----------
 
-   procedure Hal_Log_Cstr (S : System.Address)
-     with Import, Convention => C, External_Name => "hal_log_cstr";
+   --  ROM console output: the chip mask-ROM printf (esp_rom_printf), imported
+   --  directly the way the RTS's System.Text_IO does -- a ROM ABI symbol, not
+   --  linked C.  A "%s" format prints the string verbatim.  This replaces the
+   --  former hal_log_cstr shim in bare_log.c (now removed): one fewer C file, same
+   --  bytes on the wire.
+   procedure Rom_Printf (Format : System.Address; Item : System.Address)
+   with Import, Convention => C, External_Name => "esp_rom_printf";
 
-   function Write (Fd : Interfaces.C.int; Buf : System.Address;
-                   N : Interfaces.C.unsigned) return Interfaces.C.int is
+   Str_Fmt : constant String := "%s" & ASCII.NUL;
+
+   function Write
+     (Fd : Interfaces.C.int; Buf : System.Address; N : Interfaces.C.unsigned)
+      return Interfaces.C.int
+   is
       pragma Unreferenced (Fd);
       Len : constant Natural := Natural (N);
-      --  Copy into a NUL-terminated buffer and emit with one "%s" (console text
-      --  has no embedded NUL; a NUL byte would truncate, as for any "%s").
-      Tmp : String (1 .. Len + 1);
+      --  Emit in fixed-size NUL-terminated chunks: a dynamic String (1 .. Len+1)
+      --  put the whole payload on the (16 KB) task stack, so a large write could
+      --  overflow it.  Chunking bounds stack use to Chunk+1 bytes regardless of N.
+      --  (Console text has no embedded NUL; a NUL byte truncates, as for any "%s".)
+      Chunk : constant := 128;
+      Tmp   : String (1 .. Chunk + 1);
+      Done  : Natural := 0;
+      This  : Natural;
    begin
-      for I in 0 .. Len - 1 loop
-         Tmp (I + 1) :=
-           Character'Val (Integer (Load (Buf + Storage_Offset (I))));
+      while Done < Len loop
+         This := Natural'Min (Chunk, Len - Done);
+         for I in 0 .. This - 1 loop
+            Tmp (I + 1) :=
+              Character'Val (Integer (Load (Buf + Storage_Offset (Done + I))));
+         end loop;
+         Tmp (This + 1) := ASCII.NUL;
+         Rom_Printf (Str_Fmt'Address, Tmp'Address);
+         Done := Done + This;
       end loop;
-      Tmp (Len + 1) := ASCII.NUL;
-      Hal_Log_Cstr (Tmp'Address);
       return Interfaces.C.int (N);
    end Write;
 
@@ -117,7 +143,7 @@ package body Bare_Crt is
    ----------------
 
    procedure Esp_Restart
-     with Import, Convention => C, External_Name => "esp_restart";
+   with Import, Convention => C, External_Name => "esp_restart";
 
    procedure Abort_Exec is
    begin
@@ -132,10 +158,10 @@ package body Bare_Crt is
    -----------------------
 
    Eh_Frame_Start : Storage_Element
-     with Import, Convention => C, External_Name => "__eh_frame_start";
+   with Import, Convention => C, External_Name => "__eh_frame_start";
 
    procedure Register_Frame (Fde : System.Address)
-     with Import, Convention => C, External_Name => "__register_frame";
+   with Import, Convention => C, External_Name => "__register_frame";
 
    procedure Register_Eh_Frames is
    begin

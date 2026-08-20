@@ -9,6 +9,7 @@ with Ada.Real_Time;
 --  For a long or power-sensitive wait, prefer blocking on an interrupt
 --  (a Suspension_Object or a protected entry) over polling; see the book's
 --  "Waiting for an event" section.
+
 package ESP32S3.Wait is
 
    --  Call Ready repeatedly until it returns True or Timeout elapses; return
@@ -17,7 +18,6 @@ package ESP32S3.Wait is
    function Until_True
      (Ready   : access function return Boolean;
       Timeout : Ada.Real_Time.Time_Span;
-      Poll    : Ada.Real_Time.Time_Span := Ada.Real_Time.Milliseconds (1))
-      return Boolean;
+      Poll    : Ada.Real_Time.Time_Span := Ada.Real_Time.Milliseconds (1)) return Boolean;
 
 end ESP32S3.Wait;

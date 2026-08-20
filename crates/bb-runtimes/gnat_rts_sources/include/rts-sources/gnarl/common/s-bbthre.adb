@@ -323,13 +323,26 @@ package body System.BB.Threads is
       --  another thread within the Ravenscar profile, so that is why
       --  Running_Thread is used.
 
-      --  Priority changes are only possible as a result of inheriting the
-      --  ceiling priority of a protected object. Hence, it can never be set
-      --  a priority which is lower than the base priority of the thread.
+      --  Priority changes are ceiling inheritance on a PO (raise to the
+      --  ceiling, restore afterwards), so the set priority is normally >= the
+      --  thread's base.  It can be LOWER only for a thread whose kernel base
+      --  is stale-high: Activate_Tasks (s-tassta) creates a thread at
+      --  max (declared base, activator's active priority), so a task activated
+      --  while an unspecified-ceiling lock is held (default ceiling
+      --  Any_Priority'Last) is born with that elevated value as its BB base,
+      --  above its real (language-level) base.  That base is written once at
+      --  Initialize_Thread and never corrected (Change_Priority touches only
+      --  Active_Priority; the cross-task base re-assertion in s-taprop does
+      --  nothing at kernel level).  Reconcile it here: the first restore to
+      --  the real base lowers the stale base to it.  A no-op in all normal
+      --  operation (Priority >= Base), and it keeps the ceiling-locking
+      --  invariant (Active >= Base) true afterwards.
 
-      pragma Assert
-        (Queues.Running_Thread /= Null_Thread_Id
-          and then Priority >= Queues.Running_Thread.Base_Priority);
+      if Queues.Running_Thread /= Null_Thread_Id
+        and then Priority < Queues.Running_Thread.Base_Priority
+      then
+         Queues.Running_Thread.Base_Priority := Priority;
+      end if;
 
       Queues.Change_Priority (Queues.Running_Thread, Priority);
 
@@ -445,7 +458,19 @@ package body System.BB.Threads is
    begin
       Protection.Enter_Kernel;
 
-      if Id.State = Suspended then
+      if Queues.Cross_Wakeup (Id) then
+
+         --  Id lives on another, already-started CPU: the whole wakeup has
+         --  been delegated to that CPU, whose Poke handler performs it
+         --  locally, by state (Run_Cross_Cancel).  NOTHING of Id's descriptor
+         --  may be touched from here: Enter_Kernel masks only THIS core, so
+         --  an unsynchronised write to Id.State / Id.Wakeup_Signaled races
+         --  the owning core's Sleep and queue surgery and can corrupt its
+         --  ready queue.
+
+         null;
+
+      elsif Id.State = Suspended then
 
          --  The thread is already waiting so that we awake it
 
@@ -458,6 +483,8 @@ package body System.BB.Threads is
 
          Queues.Insert (Id);
 
+         pragma Assert (Id.State = Runnable);
+
       else
          --  The thread is not yet waiting so that we just signal that the
          --  Wakeup command has been executed. We are waking up a task that
@@ -465,9 +492,9 @@ package body System.BB.Threads is
          --  Sleep it has been preempted by the task awaking it.
 
          Id.Wakeup_Signaled := True;
-      end if;
 
-      pragma Assert (Id.State = Runnable);
+         pragma Assert (Id.State = Runnable);
+      end if;
 
       Protection.Leave_Kernel;
    end Wakeup;

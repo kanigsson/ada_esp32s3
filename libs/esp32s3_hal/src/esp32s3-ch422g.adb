@@ -19,7 +19,7 @@ package body ESP32S3.CH422G is
    --  Per-device guard keyed by host (one CH422G per bus) -- no protected object
    --  in a Device.  Same shape as ESP32S3.I2C's guards.
    protected type Device_Guard is
-      entry    Acquire;
+      entry Acquire;
       procedure Release;
    private
       Held : Boolean := False;
@@ -57,8 +57,7 @@ package body ESP32S3.CH422G is
    --  One-byte write to a command address, opening a SHORT-LIVED I2C Session
    --  (the host lock) that is released when Bus finalises at scope exit.
    procedure Cmd
-     (S : Session; Addr : ESP32S3.I2C.Slave_Address;
-      Value : ESP32S3.I2C.Byte; Result : out Status)
+     (S : Session; Addr : ESP32S3.I2C.Slave_Address; Value : ESP32S3.I2C.Byte; Result : out Status)
    is
       Bus   : ESP32S3.I2C.Session;
       Acked : Boolean;
@@ -78,7 +77,7 @@ package body ESP32S3.CH422G is
       Sda      : ESP32S3.GPIO.Pin_Id;
       Scl      : ESP32S3.GPIO.Pin_Id;
       Host     : ESP32S3.I2C.I2C_Host := ESP32S3.I2C.I2C0;
-      Clock_Hz : Positive             := 400_000) is
+      Clock_Hz : Positive := 400_000) is
    begin
       Dev := (Host => Host, Configured => True);
       ESP32S3.I2C.Setup (Host, Clock_Hz => Clock_Hz);
@@ -97,7 +96,7 @@ package body ESP32S3.CH422G is
       end if;
       Guards (Dev.Host).Acquire;   --  suspends until the chip is free
       S.Active := True;
-      S.Host   := Dev.Host;
+      S.Host := Dev.Host;
    end Acquire;
 
    procedure Release (S : in out Session) is
@@ -108,7 +107,8 @@ package body ESP32S3.CH422G is
       end if;
    end Release;
 
-   overriding procedure Finalize (S : in out Session) is
+   overriding
+   procedure Finalize (S : in out Session) is
    begin
       Release (S);
    end Finalize;
@@ -135,7 +135,7 @@ package body ESP32S3.CH422G is
    procedure Configure
      (S       : Session;
       IO_Dir  : IO_Direction := Inputs;
-      OC_Mode : OC_Drive     := Push_Pull;
+      OC_Mode : OC_Drive := Push_Pull;
       Result  : out Status)
    is
       Cfg : ESP32S3.I2C.Byte;
@@ -148,8 +148,11 @@ package body ESP32S3.CH422G is
       if OC_Mode = Open_Drain then
          Cfg := Cfg or Bit_OD_EN;
       end if;
-      Shadows (S.Host).Cfg := Cfg;
       Cmd (S, Addr_Set, Cfg, Result);
+      if Result = OK then
+         Shadows (S.Host).Cfg := Cfg;   --  commit the shadow only on ACK
+
+      end if;
    end Configure;
 
    -----------
@@ -165,8 +168,10 @@ package body ESP32S3.CH422G is
       else
          Cfg := Shadows (S.Host).Cfg and (not Bit_SLEEP);
       end if;
-      Shadows (S.Host).Cfg := Cfg;
       Cmd (S, Addr_Set, Cfg, Result);
+      if Result = OK then
+         Shadows (S.Host).Cfg := Cfg;
+      end if;
    end Sleep;
 
    --------------
@@ -176,25 +181,27 @@ package body ESP32S3.CH422G is
    procedure Write_IO (S : Session; Value : IO_Value; Result : out Status) is
    begin
       Check_Owned (S);
-      Shadows (S.Host).IO_Out := ESP32S3.I2C.Byte (Value);
       Cmd (S, Addr_IO, ESP32S3.I2C.Byte (Value), Result);
+      if Result = OK then
+         Shadows (S.Host).IO_Out := ESP32S3.I2C.Byte (Value);
+      end if;
    end Write_IO;
 
-   procedure Write_IO_Pin
-     (S : Session; Pin : IO_Pin; State : Pin_State; Result : out Status)
-   is
-      M : constant ESP32S3.I2C.Byte := 2 ** Natural (Pin);
-      B : ESP32S3.I2C.Byte;
+   procedure Write_IO_Pin (S : Session; Pin : IO_Pin; State : Pin_State; Result : out Status) is
+      Mask : constant ESP32S3.I2C.Byte := 2**Natural (Pin);
+      Regs : ESP32S3.I2C.Byte;
    begin
       Check_Owned (S);
-      B := Shadows (S.Host).IO_Out;
+      Regs := Shadows (S.Host).IO_Out;
       if State = High then
-         B := B or M;
+         Regs := Regs or Mask;
       else
-         B := B and (not M);
+         Regs := Regs and (not Mask);
       end if;
-      Shadows (S.Host).IO_Out := B;
-      Cmd (S, Addr_IO, B, Result);
+      Cmd (S, Addr_IO, Regs, Result);
+      if Result = OK then
+         Shadows (S.Host).IO_Out := Regs;
+      end if;
    end Write_IO_Pin;
 
    -------------
@@ -211,20 +218,18 @@ package body ESP32S3.CH422G is
       ESP32S3.I2C.Acquire (Bus, S.Host);
       ESP32S3.I2C.Read (Bus, Addr_RD, Data, Acked);
       if Acked then
-         Value  := IO_Value (Data (1));
+         Value := IO_Value (Data (1));
          Result := OK;
       else
          Result := Bus_Error;
       end if;
    end Read_IO;
 
-   procedure Read_IO_Pin
-     (S : Session; Pin : IO_Pin; State : out Pin_State; Result : out Status)
-   is
-      V : IO_Value;
+   procedure Read_IO_Pin (S : Session; Pin : IO_Pin; State : out Pin_State; Result : out Status) is
+      Value : IO_Value;
    begin
-      Read_IO (S, V, Result);
-      State := (if (V and IO_Value (2 ** Natural (Pin))) /= 0 then High else Low);
+      Read_IO (S, Value, Result);
+      State := (if (Value and IO_Value (2**Natural (Pin))) /= 0 then High else Low);
    end Read_IO_Pin;
 
    --------------
@@ -234,26 +239,28 @@ package body ESP32S3.CH422G is
    procedure Write_OC (S : Session; Value : OC_Value; Result : out Status) is
    begin
       Check_Owned (S);
-      Shadows (S.Host).OC_Out := ESP32S3.I2C.Byte (Value);
       Cmd (S, Addr_OC, ESP32S3.I2C.Byte (Value), Result);
+      if Result = OK then
+         Shadows (S.Host).OC_Out := ESP32S3.I2C.Byte (Value);
+      end if;
    end Write_OC;
 
-   procedure Write_OC_Pin
-     (S : Session; Pin : OC_Pin; State : Pin_State; Result : out Status)
-   is
-      M : constant ESP32S3.I2C.Byte := 2 ** Natural (Pin);
-      B : ESP32S3.I2C.Byte;
+   procedure Write_OC_Pin (S : Session; Pin : OC_Pin; State : Pin_State; Result : out Status) is
+      Mask : constant ESP32S3.I2C.Byte := 2**Natural (Pin);
+      Regs : ESP32S3.I2C.Byte;
    begin
       Check_Owned (S);
-      B := Shadows (S.Host).OC_Out;
+      Regs := Shadows (S.Host).OC_Out;
       if State = High then
-         B := B or M;
+         Regs := Regs or Mask;
       else
-         B := B and (not M);
+         Regs := Regs and (not Mask);
       end if;
-      B := B and 16#0F#;          --  only OC0..OC3
-      Shadows (S.Host).OC_Out := B;
-      Cmd (S, Addr_OC, B, Result);
+      Regs := Regs and 16#0F#;          --  only OC0..OC3
+      Cmd (S, Addr_OC, Regs, Result);
+      if Result = OK then
+         Shadows (S.Host).OC_Out := Regs;
+      end if;
    end Write_OC_Pin;
 
 end ESP32S3.CH422G;

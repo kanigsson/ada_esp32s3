@@ -42,28 +42,29 @@ package body System.BB.CPU_Primitives is
    --  area sits between).  __gnat_start_thread therefore reads the task entry
    --  point at [SP + 16] and the argument at [SP + 20].
 
-   --  Per-core flags shared with the BSP (s-bbbosu defines/exports them) and
-   --  the interrupt vector (highint5.S).  When a context switch is requested
-   --  from inside a native interrupt (In_Native_Int /= 0), Context_Switch
-   --  records it in Switch_Pending and returns; the vector epilogue then
-   --  dispatches to the next thread (__gnat_preempt_dispatch) from its clean
-   --  single-window context.  This keeps the cooperative SPILL_ALL_WINDOWS out
-   --  of interrupt context (ACATS CXD8002).
+   --  Per-core native-interrupt nesting depth, owned by the interrupt vector
+   --  asm (highint5.S): incremented in the masked vector prologue and
+   --  decremented in the masked vector epilogue, so it is nonzero exactly
+   --  while any native interrupt is being serviced on the core.  When GNARL
+   --  requests a context switch from inside an interrupt (e.g. Leave_Kernel
+   --  at the end of a protected action run by a handler), Context_Switch
+   --  simply returns: the vector's OUTERMOST epilogue performs the switch
+   --  itself, fully masked, by comparing First_Thread with Running_Thread
+   --  (__gnat_preempt_dispatch).  This keeps the cooperative
+   --  SPILL_ALL_WINDOWS out of interrupt context entirely.
 
    type Core_Word_Array is array (0 .. 1) of Interfaces.Unsigned_32;
    pragma Volatile_Components (Core_Word_Array);
 
-   In_Native_Int : Core_Word_Array;
-   pragma Import (Asm, In_Native_Int, "__gnat_in_native_int");
-
-   Switch_Pending : Core_Word_Array;
-   pragma Import (Asm, Switch_Pending, "__gnat_switch_pending");
+   Int_Nest : Core_Word_Array;
+   pragma Import (Asm, Int_Nest, "__gnat_int_nest");
 
    --------------------
    -- Context_Switch --
    --------------------
 
    procedure Context_Switch is
+      use System.BB.Threads;
       use System.BB.Threads.Queues;
 
       procedure Switch_Asm (Running_Slot, First_Slot : System.Address);
@@ -76,23 +77,35 @@ package body System.BB.CPU_Primitives is
       CPU_Id : constant System.Multiprocessors.CPU :=
                  Board_Support.Multiprocessors.Current_CPU;
 
-      New_Priority : constant Integer :=
-                       First_Thread_Table (CPU_Id).Active_Priority;
+      New_Priority : Integer;
    begin
-      --  If requested from inside a native interrupt, do NOT switch here:
-      --  record it and let the interrupt vector epilogue dispatch from its
-      --  clean single-window context (__gnat_preempt_dispatch).  Running the
-      --  cooperative SPILL+retw switch from the ISR window chain corrupts the
-      --  register windows (ACATS CXD8002).
+      --  Inside a native interrupt the switch is NOT performed here: the
+      --  vector's outermost epilogue compares First_Thread with Running_Thread
+      --  itself, fully masked, and dispatches from its clean single-window
+      --  context (__gnat_preempt_dispatch).  Running the cooperative
+      --  SPILL+retw switch from the ISR window chain would corrupt the
+      --  register windows.
 
-      if In_Native_Int (Integer (CPU_Id) - 1) /= 0 then
-         Switch_Pending (Integer (CPU_Id) - 1) := 1;
+      if Int_Nest (Integer (CPU_Id) - 1) /= 0 then
+         return;
+      end if;
+
+      --  Boot window: until the environment thread is registered and the
+      --  ready queue seeded, one of the table slots is still null.  There is
+      --  no context to save into (or none to resume), so do not switch --
+      --  the same guard the FreeRTOS port applies via port_xSchedulerRunning.
+
+      if Running_Thread_Table (CPU_Id) = null
+        or else First_Thread_Table (CPU_Id) = null
+      then
          return;
       end if;
 
       --  Set the board-level interrupt priority for the incoming thread
       --  (full CPU interrupt disabling is handled separately by the switch).
-      --  Mirrors the RISC-V port.
+      --  Mirrors the RISC-V port.  Read only after the null guard above.
+
+      New_Priority := First_Thread_Table (CPU_Id).Active_Priority;
 
       if New_Priority < Interrupt_Priority'Last then
          Board_Support.Interrupts.Set_Current_Priority (New_Priority);
@@ -294,6 +307,35 @@ package body System.BB.CPU_Primitives is
                  Outputs => Integer'Asm_Output ("=r", Old), Volatile => True);
       end case;
    end Enable_Interrupts;
+
+   ---------------------------------
+   -- Save_And_Disable_Interrupts --
+   ---------------------------------
+
+   function Save_And_Disable_Interrupts return Integer is
+      Old : Integer;
+   begin
+      --  rsil reads the whole PS (with the old INTLEVEL) and raises INTLEVEL
+      --  to 15 in a single instruction, so Old is the exact state to hand to
+      --  Restore_Interrupts.
+      Asm ("rsil %0, 15",
+           Outputs  => Integer'Asm_Output ("=r", Old),
+           Volatile => True);
+      return Old;
+   end Save_And_Disable_Interrupts;
+
+   ------------------------
+   -- Restore_Interrupts --
+   ------------------------
+
+   procedure Restore_Interrupts (State : Integer) is
+   begin
+      --  Write back the saved PS and rsync so the masking change takes effect
+      --  before the next instruction.
+      Asm ("wsr.ps %0" & ASCII.LF & ASCII.HT & "rsync",
+           Inputs   => Integer'Asm_Input ("r", State),
+           Volatile => True);
+   end Restore_Interrupts;
 
    --------------------
    -- Initialize_CPU --

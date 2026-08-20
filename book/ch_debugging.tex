@@ -20,12 +20,12 @@ of the debug tools; one command fetches them:
 One subtlety is worth knowing: the S3 needs the \emph{S3-specific}
 \texttt{xtensa-esp32s3-elf-gdb}; the Alire crate's esp32 (LX6) GDB silently fails
 on it. \texttt{./x debug} selects the right one. From there it is ordinary GDB on
-\texttt{app.elf} -- breakpoints, \texttt{step}, \texttt{print},
+\texttt{app.elf}: breakpoints, \texttt{step}, \texttt{print},
 \texttt{backtrace}. Two options matter on this target:
 
 \begin{itemize}
   \item \texttt{--smp} exposes \emph{both} LX7 cores as GDB threads
-        (\texttt{info threads}), so you can see what each core is doing --
+        (\texttt{info threads}), so you can see what each core is doing,
         essential for a cross-core hang.
   \item \texttt{--attach} halts the board \emph{in place} without resetting it, so
         you can examine a live hang or crash exactly where it stopped (a
@@ -48,8 +48,8 @@ tools fetched once:
 ./x get-debug-tools     # pinned, SHA-256-verified OpenOCD + xtensa-esp32s3-elf-gdb
 \end{lstlisting}
 
-And \emph{code intelligence} -- completion, go-to-definition, diagnostics, hover
--- comes from the \textbf{Ada Language Server}, which ships inside the AdaCore
+And \emph{code intelligence} (completion, go-to-definition, diagnostics, hover)
+comes from the \textbf{Ada Language Server}, which ships inside the AdaCore
 toolchain (nothing to install separately). It only needs to be pointed at the
 example's \texttt{.gpr} project file, shown for each editor below.
 
@@ -61,7 +61,7 @@ configuration in \texttt{.vscode/} (\texttt{tasks.json}, \texttt{launch.json},
 extensions:
 
 \begin{description}[style=nextline]
-\item[Ada \& SPARK (\texttt{AdaCore.ada}).] The Ada Language Server -- required,
+\item[Ada \& SPARK (\texttt{AdaCore.ada}).] The Ada Language Server: required,
   for all code intelligence.
 \item[Native Debug (\texttt{webfreak.debug}).] A GDB frontend, needed only for
   \texttt{F5} debugging. \texttt{cppdbg} cannot walk the Xtensa register-window
@@ -93,7 +93,7 @@ problem matcher.
 
 To \textbf{debug} (\texttt{F5}, ``Ada: debug (OpenOCD + GDB)''): build \emph{and
 flash} the example first, so the chip runs the same image whose \texttt{app.elf}
-you debug -- the launch only \emph{attaches}, so a stale or different-profile
+you debug. The launch only \emph{attaches}, so a stale or different-profile
 image leaves the breakpoint addresses mismatched. It starts OpenOCD and halts at
 \texttt{app\_main} (the shared boot-glue entry; these GNAT images have no C
 \texttt{main}); set breakpoints in the Ada source and continue/step.
@@ -115,7 +115,7 @@ OpenOCD + GDB launch described above.
 \subsection{Vim and Neovim}\index{Vim}\index{termdebug}
 
 The \texttt{ide/vim-ada-esp32} plugin gives the same actions as Vim commands. It
-is pure Vimscript -- nothing to compile -- and needs \textbf{Vim 8.1+ with
+is pure Vimscript (nothing to compile) and needs \textbf{Vim 8.1+ with
 \texttt{+terminal}} (which bundles the \texttt{termdebug} GDB frontend); Neovim
 works too. Install it with one command, which symlinks the plugin into Vim's and
 Neovim's native package directories; because it is a symlink \emph{into} the repo,
@@ -125,7 +125,7 @@ a \texttt{git pull} updates it in place:
 ./x install-vim
 \end{lstlisting}
 
-Or wire it up by hand -- it has the standard \texttt{plugin/} layout:
+Or wire it up by hand; it has the standard \texttt{plugin/} layout:
 
 \begin{lstlisting}[style=sh]
 " vim-plug
@@ -153,7 +153,7 @@ directory (\texttt{esp32s3\_gpio0\_blink}), with tab-completion; the chosen
 example, port and profile persist (in \texttt{g:ada\_esp32\_example} and friends)
 so later commands reuse them without re-prompting.
 
-\textbf{Debugging} uses Vim's built-in \texttt{termdebug} -- the Vim analog of
+\textbf{Debugging} uses Vim's built-in \texttt{termdebug}, the Vim analog of
 the Native Debug setup, relaying GDB's own frames so it handles Xtensa correctly.
 After a build:
 
@@ -170,7 +170,7 @@ From there \texttt{:Continue} runs to it, \texttt{:Break src/foo.adb:53} (or
 stopped automatically when you quit the session. One inherent caveat: a
 \texttt{:Over} across a \emph{blocking} statement (a \texttt{delay}, an entry
 call) can step into the hand-written Xtensa assembly (the interrupt vectors or
-context switch), which carries no debug bounds -- GDB then reports ``cannot find
+context switch), which carries no debug bounds. GDB then reports ``cannot find
 bounds of current function.'' Set a breakpoint past the statement and
 \texttt{:Continue} instead.
 
@@ -189,7 +189,7 @@ native LSP / vim-lsp and set the same \texttt{ada.projectFile} setting.
 
 An unhandled fault prints a register dump and a backtrace of program-counter
 values over the console (a ``Guru Meditation''). You do not need a live debugger
-to read it -- turn the addresses back into source with \texttt{addr2line} against
+to read it: turn the addresses back into source with \texttt{addr2line} against
 the ELF:
 
 \begin{lstlisting}[style=sh]
@@ -197,7 +197,7 @@ xtensa-esp32s3-elf-addr2line -fe build/app.elf 0x4200abcd 0x4200ef01
 \end{lstlisting}
 
 In the dump, \texttt{EXCVADDR} is the faulting data address and \texttt{EXCCAUSE}
-the reason -- a \texttt{LoadStoreError} (a bad data access), or an
+the reason: a \texttt{LoadStoreError} (a bad data access), or an
 \texttt{InstructionFetchError} (a wild jump, often a corrupted stack or a stray
 pointer). Flash, reproduce, decode: that loop localises most faults without ever
 attaching a debugger.
@@ -207,28 +207,134 @@ attaching a debugger.
 The runtime helps before you reach for a tool at all:
 
 \begin{itemize}
-  \item \textbf{Precise stack-overflow detection.} Each task arms a hardware
-        watchpoint near its stack limit, so an overflow faults \emph{precisely}
-        (a debug exception) instead of silently corrupting a neighbour -- and on
-        the \texttt{full} profile the runtime can turn it into a catchable
-        \texttt{Storage\_Error}.
+  \item \textbf{Precise stack-overflow detection \textemdash{} and recovery.}
+        Every profile guards the \emph{running} task with a hardware
+        watchpoint a redzone above its stack limit: the context switch
+        re-arms it for the incoming thread on every switch (cooperative and
+        preemptive alike), so an overflow write faults \emph{precisely} (a
+        debug exception) instead of silently corrupting a neighbour \textemdash{}
+        whichever task overflows, whenever it runs.  On the \texttt{full} and \texttt{embedded} profiles the
+        build additionally links the recovery path, which turns the trip into
+        a \texttt{Storage\_Error} raised in the faulting task and caught by
+        an ordinary \texttt{when Storage\_Error} handler \textemdash{}
+        hardware-verified by driving a task into deliberate recursive overflow
+        and watching its handler run, with the task alive afterwards.
+        \texttt{light-tasking} stays detection-only: a trip parks in the
+        panic breadcrumb dump.
+
+        One constraint follows for \emph{diagnostic tools}: the watched
+        redzone sits 2\,KB above each task's stack limit, and any tool that
+        writes near the limit trips it.  A stack high-water monitor that
+        paints the unused stack with a sentinel must start its paint (and its
+        scan) \emph{above} the redzone plus the 64-byte watch window \textemdash{}
+        paint from the very limit and the monitor itself raises the
+        \texttt{Storage\_Error} it set out to measure.  Nothing is lost by
+        stopping short: a task that ever reached the redzone would take
+        \texttt{Storage\_Error} anyway, so the usable stack \emph{is} what
+        lies above it.  (The run-statistics harness of \S\ref{ch:perf} is a
+        worked example of both the technique and the trap.)
+
+        The recovery path has one design constraint worth recording: the
+        debug-exception handler cannot simply call the raise through an
+        assembly trampoline, because Xtensa \texttt{gas} cannot emit CFI and
+        an FDE-less frame aborts the ZCX unwinder's walk \textemdash{} the
+        exception would never reach its handler.  Instead the handler
+        \emph{emulates a \texttt{call4}} from the faulting instruction into
+        the runtime's raise procedure (sets the call4-encoded return address
+        and \texttt{PS.CALLINC}, then \texttt{rfi}), so the unwinder only
+        ever walks real, compiler-described Ada frames.  The redzone is
+        2\,KB: the raise and the unwinder's own machinery run on the faulting
+        stack \emph{below} the watched line before recovery lands.
   \item \textbf{A fault safe-state hook.} The \texttt{esp32s3\_exceptions}
-        example wraps the panic handler to classify a fault -- stack overflow
-        versus other -- against the running task's stack window, latch a safe
+        example wraps the panic handler to classify a fault (stack overflow
+        versus other) against the running task's stack window, latch a safe
         state, and print an explicit \texttt{*** STACK OVERFLOW ***} verdict
         before the board resets.
   \item \textbf{The last-chance handler.} Any exception that escapes every handler
         ends up in the runtime's last-chance handler; on the leanest profile,
-        where exceptions cannot propagate across calls, that is your fault report
-        -- a message and a controlled reset.
+        where exceptions cannot propagate across calls, that is your fault report:
+        a message and a controlled reset.
 \end{itemize}
 
 \textbf{A note on console output while debugging.} \texttt{Ada.Text\_IO} reaches
 \texttt{/dev/ttyACM0}; for terse status from interrupt or early-boot context the
 examples call the ROM \texttt{esp\_rom\_printf}, which is always available. When
-two cores -- or an interrupt handler and a task -- might print at once, funnel
+two cores (or an interrupt handler and a task) might print at once, funnel
 output through one task: interleaved single-character writes have themselves been
 mistaken for bugs more than once.
+
+\section{Breadcrumbs at the panic park}\index{panic}\index{breadcrumbs}\index{double exception}\index{PRID}
+
+When a fault escalates past every handler \textemdash{} an unhandled
+exception, a double exception, a debug exception with no debugger attached
+\textemdash{} the vendored vectors funnel into \texttt{\_xt\_panic}, which
+used to be a bare \texttt{j .}: the board parked with the evidence locked in
+special registers that the next reset destroys.  \texttt{start.S} now dumps
+the machine state to a fixed block (\texttt{\_\_gnat\_panic\_dump}) before
+parking: EXCCAUSE and EXCVADDR, EPC1..EPC7 with their EPS twins, DEPC, PS,
+\texttt{a0}/\texttt{a1}, WINDOWBASE/WINDOWSTART, PRID, and a marker for which
+entry point was taken.  The first writer wins \textemdash{} a magic word gates
+the block, so when both cores pile into the park the original fault survives
+\textemdash{} and the block lives in \texttt{.data}, re-initialised at every
+boot, so a stale dump cannot masquerade as a fresh one.  One JTAG
+\texttt{mdw} reads the whole story out of a wedged board.
+
+Three decoding traps, each paid for in hours.  The double-exception vector
+\emph{overwrites} EXCCAUSE with a panic-reason code before calling
+\texttt{\_xt\_panic}, so ``cause 2'' at a double-exception park means
+\emph{double exception}, not \emph{instruction fetch error}.  PRID does
+not name the core by its whole value: bit~13 alone does.  On the ESP32-S3,
+\texttt{16\#CDCD\#} is core~0 and \texttt{16\#ABAB\#} is core~1
+\textemdash{} misread that and every per-core deduction that follows is
+backwards.
+
+The third trap is the most seductive: a halted PC is not always a fault.  The
+runtime parks \emph{deliberately} in several places \textemdash{} the panic
+park above, and the interrupt vectors' stack sanity net
+(\S\ref{ch:interrupts}), which parks with its evidence in
+\texttt{\_\_gnat\_bad\_sp}.\index{\_\_gnat\_bad\_sp}  At a deliberate park the
+special registers are \emph{stale}: EXCCAUSE and EPC1 still hold whatever the
+last handled exception left there, and on the sanity-net path the vector has
+even reused \texttt{sp} to hold the interrupted PC.  Read those registers as
+if they described a live fault and they will tell you a detailed, coherent,
+wrong story.  We once diagnosed ``register-window corruption on PSRAM
+stacks'' from exactly such a read \textemdash{} stale EXCCAUSE, a
+flash-address ``SP'' \textemdash{} when the truth was the sanity net itself
+parking on a then-unrecognised (and perfectly valid) PSRAM stack address.  So
+before decoding anything: symbolise the halted PC.  If it sits on a park loop,
+identify \emph{which} park, and trust only the breadcrumbs that park wrote
+deliberately.
+
+\section{Hardware watchpoints without a debugger}\index{DBREAK}\index{watchpoint}\index{debug exception}
+
+OpenOCD watchpoints have two failure modes on this chip: they cannot be armed
+early enough to catch a corruption that happens inside the first second of
+boot, and an armed watchpoint over an address the ROM itself uses turns reset
+into a watchdog loop.  The escape is to let the \emph{firmware} arm the
+watchpoint at exactly the right moment \textemdash{} three instructions:
+
+\begin{lstlisting}[style=sh]
+wsr.dbreaka0  <address>       # the word to watch
+wsr.dbreakc0  16#8000_003C#   # store-break, 4-byte mask
+isync                          # (16#4000_003C# = load-break)
+\end{lstlisting}
+
+If a debugger is attached, the hit halts the core at the offending store with
+the writer's PC on screen.  If \emph{no} debugger is attached the hit becomes
+a debug exception that funnels into \texttt{\_xt\_panic} \textemdash{} and
+the breadcrumb block's EPC6 slot (the debug level is~6) records the writer's
+PC anyway.  A store-watch armed after setup, plus one \texttt{mdw} after the
+park, identified in one boot a rogue writer that three days of halt-and-inspect
+archaeology had missed.
+
+The technique has a sting worth knowing even if you never use it: DBREAK state
+\emph{survives soft resets}.  The full runtime's stack-overflow guard arms a
+DBREAK in normal operation, so reflashing from a full-profile image to any
+other image used to inherit a live watchpoint over what is now unrelated data
+\textemdash{} and the new image died at boot with a debuggerless debug
+exception.  \texttt{start.S} therefore zeroes \texttt{DBREAKC0/1} and
+\texttt{IBREAKENABLE} on both cores before anything else runs; if you port the
+boot path elsewhere, keep that.
 
 \section{Decoding the compiler's bare-metal complaints}
 \index{No\_Implicit\_Dynamic\_Code}\index{accessibility check}\index{restrictions}
@@ -239,13 +345,13 @@ one stops a build it can be baffling. Here are the ones you are most likely to m
 coming from C, what each really means, and the fix.
 
 \paragraph{\texttt{subprogram must not be deeper than access type}.}
-You took \texttt{'Access} of a \emph{nested} subprogram -- one declared inside
-another subprogram -- to use as a callback. On a hosted target the compiler would
+You took \texttt{'Access} of a \emph{nested} subprogram (one declared inside
+another subprogram) to use as a callback. On a hosted target the compiler would
 build a \emph{trampoline} (a scrap of code on the stack) to carry the enclosing
 frame; the \texttt{No\_Implicit\_Dynamic\_Code} restriction forbids writing code to
 the stack at all, and on this chip such a trampoline faults outright. \emph{Fix:}
 move the callback to library level (the top of a package) and pass any state it
-needs through a context parameter rather than capturing it -- closure-free. This is
+needs through a context parameter rather than capturing it: closure-free. This is
 why every callback in this book is a library-level, \texttt{Ctx}-carrying
 subprogram (\S\ref{ch:ada-primer} introduces subprograms; the HAL callbacks follow
 this rule throughout).
@@ -253,7 +359,7 @@ this rule throughout).
 \paragraph{\texttt{accessibility check failed} (a \texttt{Program\_Error} at run
 time), or \texttt{non-local pointer cannot point to local object} (at compile
 time).} You stored an \texttt{'Access} of an object into something that outlives it
--- a library-level variable, a registry, a longer-lived record. Once the object's
+into a library-level variable, a registry, a longer-lived record. Once the object's
 scope ends the stored pointer would dangle, so Ada rejects it: at compile time when
 it can prove the lifetimes, at run time otherwise. \emph{Fix:} give the object the
 lifetime the pointer assumes, which usually means declaring it at library level.
@@ -262,7 +368,7 @@ filesystem mount in a library-level handler, cured by moving the mount into a
 library-level package.)
 
 \paragraph{\texttt{violation of restriction No\_X}.}
-You used a feature the chosen runtime profile bans -- a heap allocator, a second
+You used a feature the chosen runtime profile bans: a heap allocator, a second
 task entry, an exception handler under a no-propagation profile, and so on. The
 profile is a contract, and the compiler holds you to it. \emph{Fix:} either avoid
 the feature, or build under a richer profile (light-tasking $\rightarrow$ embedded
@@ -270,15 +376,15 @@ $\rightarrow$ full) that permits it; Chapter~\ref{ch:profiles} maps features to
 profiles.
 
 \paragraph{\texttt{Constraint\_Error} (a range or validity check).}
-A value left the range its (sub)type allows -- an index past the end of an array,
+A value left the range its (sub)type allows: an index past the end of an array,
 an out-of-range assignment, a bad enumeration read from external data. Unlike the
 above, this is almost always a genuine bug in your data or arithmetic rather than a
 profile rule. \emph{Fix:} find the offending value; the type told you its range, so
-the check is doing its job. Build with checks on (\texttt{-gnata}) while developing
--- a release build may have them off, turning the same mistake into silent
+the check is doing its job. Build with checks on (\texttt{-gnata}) while developing;
+a release build may have them off, turning the same mistake into silent
 corruption.
 
 The throughline is that each message names a guarantee the bare-metal target makes
--- no stack-written code, no dangling pointers, no banned features, no out-of-range
-values -- and points at the one place you broke it. They read as obstacles at first
+(no stack-written code, no dangling pointers, no banned features, no out-of-range
+values) and points at the one place you broke it. They read as obstacles at first
 and as a safety net soon after.
