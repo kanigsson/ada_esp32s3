@@ -20,16 +20,17 @@ the working setup in the sibling `../lilyt5/prove`. The proof-only projects use
 
 | Tool | Version |
 |------|---------|
-| `gnatprove` | FSF 15.0 (Alire release `gnatprove_15.1.0`) |
-| Provers | Alt-Ergo 2.6.0, cvc5 1.2.1, Z3 |
-| Why3 | 1.7.1 |
-| `gnat` (xtensa-esp32-elf cross) | 15.2.0 |
-| `gprbuild` | 26.0.0 |
+| `gnatprove` | FSF 16.1.0 (Alire release `gnatprove_16.1.0`) |
+| Provers | Alt-Ergo 2.6.1, cvc5 1.3.2, Z3 4.15.4 |
+| Why3 | 1.8.2 |
+| `gnat` (xtensa-esp32-elf cross) | 15.3.0 (Alire `gnat_xtensa_esp32_elf_15.3.1`) |
+| `gprbuild` | 26.0.0 (Alire `gprbuild_26.0.1`) |
 
 The cross GNAT, gprbuild and the xtensa-dynconfig plugin are resolved
 Alire-free by `tools/sdk-env.sh` (search root `$ESP32S3_ADA_TOOLCHAINS`,
-default `~/.local/share/alire/toolchains`). `gnatprove` is auto-located in
-`~/.local/share/alire/releases/gnatprove_*` or taken from `$GNATPROVE_BIN`.
+default `~/.local/share/alire/toolchains`). `gnatprove` is taken from
+`$GNATPROVE_BIN` when set, otherwise the newest installed Alire release under
+`~/.local/share/alire/releases/gnatprove_*` is preferred over `PATH`.
 You don't set any of this by hand — `prove.sh` does it.
 
 ## Projects

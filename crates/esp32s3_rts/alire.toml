@@ -1,5 +1,5 @@
 name = "esp32s3_rts"
-description = "Dual-core SMP bare-metal Ada runtime for the ESP32-S3 (light-tasking/Jorvik, embedded, full profiles)"
+description = "Dual-core SMP bare-metal Ada runtime for the ESP32-S3"
 version = "0.1.0-dev"
 
 authors = ["D. Howells"]
